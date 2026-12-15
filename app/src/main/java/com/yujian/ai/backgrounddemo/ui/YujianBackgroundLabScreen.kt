@@ -94,6 +94,7 @@ fun YujianBackgroundLabScreen(
     var viewportHeight by remember { mutableIntStateOf(2400) }
     var viewportDensity by remember { mutableFloatStateOf(3f) }
     var v2Host by remember { mutableStateOf<WaterGLSurfaceView?>(null) }
+    val v2HostRef = remember { java.util.concurrent.atomic.AtomicReference<WaterGLSurfaceView?>(null) }
     val exportScope = rememberCoroutineScope()
 
     LaunchedEffect(state.v1HostAllowed) {
@@ -140,8 +141,14 @@ fun YujianBackgroundLabScreen(
                     onReady = { ready, detail -> viewModel.onV2Ready(ready, detail) },
                     onFrameStats = { cpu, first -> viewModel.onV2FrameStats(cpu, first) },
                     onQuality = { level -> viewModel.onV2Quality(level) },
-                    viewRef = { v2Host = it },
-                    onHostDisposed = { disposed -> if (v2Host === disposed) v2Host = null },
+                    viewRef = {
+                        v2Host = it
+                        v2HostRef.set(it)
+                    },
+                    onHostDisposed = { disposed ->
+                        if (v2Host === disposed) v2Host = null
+                        v2HostRef.compareAndSet(disposed, null)
+                    },
                     staticBackgroundMode = state.staticBackgroundMode.code,
                     staticBackgroundParticipation = state.staticBackgroundParticipation.code,
                     v1HostMounted = state.v1HostAllowed,
@@ -407,7 +414,8 @@ fun YujianBackgroundLabScreen(
                                                 runBlocking { V2EvidenceExportCoordinator.awaitUiFrame() }
                                             } else {
                                                 viewModel.switchToTab03V2ForCapture(saved.staticBackgroundMode)
-                                                runBlocking { V2EvidenceExportCoordinator.awaitLiveGlHost { v2Host } }
+                                                val liveHost = runBlocking { V2EvidenceExportCoordinator.awaitLiveGlHost { v2HostRef.get() } }
+                                                liveHost?.beginCaptureSession()
                                             }
                                             onValidFrame()
                                         }
@@ -421,13 +429,13 @@ fun YujianBackgroundLabScreen(
                                             return if (V2EvidenceExportCoordinator.isV1OrMasterShot(spec.name)) {
                                                 V2EvidenceExportCoordinator.captureV1WindowFrame(rootView, spec)
                                             } else {
-                                                V2EvidenceExportCoordinator.captureV2ModeShotBlocking(v2Host, spec)
+                                                V2EvidenceExportCoordinator.captureV2ModeShotBlocking(v2HostRef.get(), spec)
                                             }
                                         }
 
                                         override fun restoreUserState() {
                                             runBlocking {
-                                                V2EvidenceExportCoordinator.endHostCaptureSession(v2Host)
+                                                V2EvidenceExportCoordinator.endHostCaptureSession(v2HostRef.get())
                                             }
                                             viewModel.restoreUserStateAfterCapture(saved)
                                         }
@@ -471,7 +479,7 @@ fun YujianBackgroundLabScreen(
                                                 ready = if (V2EvidenceExportCoordinator.isV1OrMasterShot(spec.name)) {
                                                     Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && rootView.isAttachedToWindow
                                                 } else {
-                                                    v2Host?.hasLiveGlSurface() == true
+                                                    v2HostRef.get()?.hasLiveGlSurface() == true
                                                 }
                                             }
                                             cb(ready)
@@ -481,7 +489,7 @@ fun YujianBackgroundLabScreen(
                                             if (result.spec.name == "05_TAB03_V2_DEFAULT" && frozenShot05Snapshot == null) {
                                                 frozenShot05Snapshot = result.frozenRuntimeSnapshot ?: runBlocking {
                                                     V2EvidenceExportCoordinator.captureRuntimeSnapshot(
-                                                        host = v2Host,
+                                                        host = v2HostRef.get(),
                                                         uiState = viewModel.uiState.value,
                                                         capturedPngs = emptyMap(),
                                                         captureManifest = emptyMap(),
@@ -504,7 +512,7 @@ fun YujianBackgroundLabScreen(
                                         )
                                     } else {
                                         V2EvidenceExportCoordinator.captureRuntimeSnapshot(
-                                            host = v2Host,
+                                            host = v2HostRef.get(),
                                             uiState = viewModel.uiState.value,
                                             capturedPngs = capturedPngs,
                                             captureManifest = manifest,

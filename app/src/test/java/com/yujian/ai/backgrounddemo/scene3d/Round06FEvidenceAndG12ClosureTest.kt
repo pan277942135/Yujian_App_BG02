@@ -45,7 +45,7 @@ class Round06FEvidenceAndG12ClosureTest {
             for (x in 0 until w) {
                 val fy = y.toFloat() / h
                 val fx = x.toFloat() / w
-                val r = (20 + 60 * kotlin.math.sin(fx * 14f).toFloat().coerceAtLeast(0f)).toInt()
+                val r = (20 + 60 * kotlin.math.sin(fx * 14f).coerceAtLeast(0f)).toInt()
                 val g = (95 + 110 * (1f - fy)).toInt()
                 val b = (150 + 80 * (1f - fy)).toInt()
                 bmp.setPixel(x, y, Color.argb(255, r, g, b))

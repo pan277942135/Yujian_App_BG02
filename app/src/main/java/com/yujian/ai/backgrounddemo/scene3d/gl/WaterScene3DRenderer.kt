@@ -1,5 +1,6 @@
 package com.yujian.ai.backgrounddemo.scene3d.gl
 
+import android.opengl.EGL14
 import android.opengl.GLES30
 import com.yujian.ai.backgrounddemo.scene3d.WaterScene3D
 import com.yujian.ai.backgrounddemo.scene3d.bubbles.WaterBubble3DSystem
@@ -183,7 +184,15 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         ShaderUniformContract.GLES30ProgramUniformIntrospector
     internal var programCompiler: ((ShaderUniformContract.ShaderProgramId, String, String) -> ShaderUniformContract.ProgramCompileStatus)? =
         null
-    internal var glErrorProvider: (() -> Int) = { GLES30.glGetError() }
+    internal var glErrorProvider: (() -> Int) = {
+        val hasCtx = try {
+            val ctx = EGL14.eglGetCurrentContext()
+            ctx != null && ctx != EGL14.EGL_NO_CONTEXT
+        } catch (_: Throwable) {
+            false
+        }
+        if (hasCtx) GLES30.glGetError() else GLES30.GL_NO_ERROR
+    }
     internal var glContextSetupHook: (() -> Unit)? = null
     @androidx.annotation.VisibleForTesting
     internal var testFboCreator: ((Int, Int) -> WaterGpuResourceManager.FboGpu)? = null

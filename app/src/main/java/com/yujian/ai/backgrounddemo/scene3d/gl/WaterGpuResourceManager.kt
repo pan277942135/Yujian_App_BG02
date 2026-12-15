@@ -1,5 +1,6 @@
 package com.yujian.ai.backgrounddemo.scene3d.gl
 
+import android.opengl.EGL14
 import android.opengl.GLES30
 import com.yujian.ai.backgrounddemo.scene3d.mesh.MeshData
 
@@ -291,6 +292,7 @@ class WaterGpuResourceManager {
     fun deleteFbo(fbo: FboGpu?) {
         if (fbo == null) return
         if (!fbos.remove(fbo)) return
+        if (!hasCurrentEglContext()) return
         GLES30.glDeleteFramebuffers(1, intArrayOf(fbo.framebuffer), 0)
         GLES30.glDeleteTextures(1, intArrayOf(fbo.colorTex), 0)
         if (fbo.depthTex != 0) GLES30.glDeleteTextures(1, intArrayOf(fbo.depthTex), 0)
@@ -337,24 +339,27 @@ class WaterGpuResourceManager {
     }
 
     fun releaseAll() {
-        fbos.forEach {
-            GLES30.glDeleteFramebuffers(1, intArrayOf(it.framebuffer), 0)
-            GLES30.glDeleteTextures(1, intArrayOf(it.colorTex), 0)
-            if (it.depthTex != 0) GLES30.glDeleteTextures(1, intArrayOf(it.depthTex), 0)
-            if (it.depthRbo != 0) GLES30.glDeleteRenderbuffers(1, intArrayOf(it.depthRbo), 0)
+        val canDeleteGl = hasCurrentEglContext()
+        if (canDeleteGl) {
+            fbos.forEach {
+                GLES30.glDeleteFramebuffers(1, intArrayOf(it.framebuffer), 0)
+                GLES30.glDeleteTextures(1, intArrayOf(it.colorTex), 0)
+                if (it.depthTex != 0) GLES30.glDeleteTextures(1, intArrayOf(it.depthTex), 0)
+                if (it.depthRbo != 0) GLES30.glDeleteRenderbuffers(1, intArrayOf(it.depthRbo), 0)
+            }
+            meshes.forEach {
+                GLES30.glDeleteVertexArrays(2, intArrayOf(it.vao, it.wireVao), 0)
+                GLES30.glDeleteBuffers(3, intArrayOf(it.vbo, it.ibo, it.edgeIbo), 0)
+            }
+            programs.forEach { GLES30.glDeleteProgram(it) }
+            bubbleGpu?.let {
+                GLES30.glDeleteVertexArrays(1, intArrayOf(it.quadVao), 0)
+                GLES30.glDeleteBuffers(2, intArrayOf(it.cornerVbo, it.instanceVbo), 0)
+            }
         }
         fbos.clear()
-        meshes.forEach {
-            GLES30.glDeleteVertexArrays(2, intArrayOf(it.vao, it.wireVao), 0)
-            GLES30.glDeleteBuffers(3, intArrayOf(it.vbo, it.ibo, it.edgeIbo), 0)
-        }
         meshes.clear()
-        programs.forEach { GLES30.glDeleteProgram(it) }
         programs.clear()
-        bubbleGpu?.let {
-            GLES30.glDeleteVertexArrays(1, intArrayOf(it.quadVao), 0)
-            GLES30.glDeleteBuffers(2, intArrayOf(it.cornerVbo, it.instanceVbo), 0)
-        }
         bubbleGpu = null
     }
 
@@ -373,6 +378,18 @@ class WaterGpuResourceManager {
      * never fabricates a device description in a no-GPU sandbox.
      */
     fun gpuCapabilities(): Map<String, Any> {
+        if (!hasCurrentEglContext()) {
+            return mapOf(
+                "gpu_vendor" to "UNAVAILABLE",
+                "gpu_renderer" to "UNAVAILABLE",
+                "gles_version" to "UNAVAILABLE",
+                "glsl_version" to "UNAVAILABLE",
+                "egl_config" to "NO_CURRENT_EGL_CONTEXT",
+                "depth_texture_supported" to false,
+                "timer_query_extension" to false,
+                "extensions" to emptyList<String>(),
+            )
+        }
         fun str(what: Int): String = try {
             GLES30.glGetString(what) ?: "UNAVAILABLE"
         } catch (t: Throwable) {
@@ -389,6 +406,13 @@ class WaterGpuResourceManager {
             "timer_query_extension" to (exts.contains("EXT_disjoint_timer_query") || exts.contains("disjoint_timer_query")),
             "extensions" to exts.split(" ").filter { it.length > 2 },
         )
+    }
+
+    private fun hasCurrentEglContext(): Boolean = try {
+        val ctx = EGL14.eglGetCurrentContext()
+        ctx != null && ctx != EGL14.EGL_NO_CONTEXT
+    } catch (_: Throwable) {
+        false
     }
 
     private fun buildEdgeIndices(tris: IntArray): IntArray {

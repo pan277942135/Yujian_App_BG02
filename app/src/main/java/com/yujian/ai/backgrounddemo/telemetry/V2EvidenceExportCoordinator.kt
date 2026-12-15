@@ -12,6 +12,7 @@ import android.view.PixelCopy
 import android.view.View
 import android.view.Window
 import androidx.compose.runtime.withFrameNanos
+import androidx.core.graphics.createBitmap
 import com.yujian.ai.backgrounddemo.model.EffectiveRenderer
 import com.yujian.ai.backgrounddemo.model.WaterTabId
 import com.yujian.ai.backgrounddemo.scene3d.WaterScene3D
@@ -54,6 +55,7 @@ object V2EvidenceExportCoordinator {
     suspend fun awaitUiFrame() {
         withContext(Dispatchers.Main) {
             withFrameNanos { }
+            withFrameNanos { }
         }
     }
 
@@ -62,8 +64,10 @@ object V2EvidenceExportCoordinator {
         if (current != null && (current.hasLiveGlSurface() || current.firstFrameState == V2FirstFrameState.FAILED)) {
             return current
         }
+        val isRobolectric = Build.FINGERPRINT.equals("robolectric", ignoreCase = true)
         val deadline = System.currentTimeMillis() + GL_READY_WAIT_TIMEOUT_MS
         var nullFrames = 0
+        var unattachedFrames = 0
         while (System.currentTimeMillis() < deadline) {
             val h = hostProvider()
             if (h != null && (h.hasLiveGlSurface() || h.firstFrameState == V2FirstFrameState.FAILED)) {
@@ -80,11 +84,17 @@ object V2EvidenceExportCoordinator {
             }
             if (after == null) {
                 nullFrames++
-                if (nullFrames >= 3) return null
+                unattachedFrames = 0
+                if (nullFrames >= 10) return null
             } else {
                 nullFrames = 0
-                // Headless/Robolectric test harnesses without a window never attach a surface.
-                if (!after.isAttachedToWindow && after.width <= 0 && after.height <= 0) return after
+                if (!after.isAttachedToWindow && after.width <= 0 && after.height <= 0) {
+                    unattachedFrames++
+                    // Headless/Robolectric test harnesses without a window never attach a surface.
+                    if (isRobolectric || unattachedFrames >= 12) return after
+                } else {
+                    unattachedFrames = 0
+                }
             }
         }
         return hostProvider()
@@ -116,7 +126,7 @@ object V2EvidenceExportCoordinator {
         val loc = IntArray(2)
         rootView.getLocationInWindow(loc)
         val srcRect = Rect(loc[0], loc[1], loc[0] + w, loc[1] + h)
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val bmp = createBitmap(w, h)
         val ht = HandlerThread("YujianV1Capture").apply { start() }
         try {
             val latch = CountDownLatch(1)

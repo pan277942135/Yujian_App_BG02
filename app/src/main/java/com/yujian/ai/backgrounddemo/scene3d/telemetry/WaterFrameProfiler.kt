@@ -1,5 +1,6 @@
 package com.yujian.ai.backgrounddemo.scene3d.telemetry
 
+import android.opengl.EGL14
 import android.opengl.GLES30
 import kotlin.math.roundToInt
 
@@ -52,7 +53,13 @@ class WaterFrameProfiler {
 
     /** Legacy no-arg detector (source-of-truth = extension string only, conservative). */
     fun detectGpuTiming() {
-        val exts = runCatching { GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: "" }.getOrDefault("")
+        val hasCtx = try {
+            val ctx = EGL14.eglGetCurrentContext()
+            ctx != null && ctx != EGL14.EGL_NO_CONTEXT
+        } catch (_: Throwable) {
+            false
+        }
+        val exts = if (hasCtx) runCatching { GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: "" }.getOrDefault("") else ""
         detectGpuTiming(exts.contains("EXT_disjoint_timer_query") || exts.contains("disjoint_timer_query"), false)
     }
 

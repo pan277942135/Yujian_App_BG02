@@ -1,5 +1,6 @@
 package com.yujian.ai.backgrounddemo.scene3d.telemetry
 
+import android.opengl.EGL14
 import android.opengl.GLES30
 
 /**
@@ -114,7 +115,15 @@ class GpuTimer(private val profiler: WaterFrameProfiler) {
 
     fun close() {
         if (query != 0) {
-            try { GLES30.glDeleteQueries(1, intArrayOf(query), 0) } catch (t: Throwable) { /* ignore */ }
+            val hasCtx = try {
+                val ctx = EGL14.eglGetCurrentContext()
+                ctx != null && ctx != EGL14.EGL_NO_CONTEXT
+            } catch (_: Throwable) {
+                false
+            }
+            if (hasCtx) {
+                try { GLES30.glDeleteQueries(1, intArrayOf(query), 0) } catch (_: Throwable) { /* ignore */ }
+            }
         }
         query = 0
         enabled = false

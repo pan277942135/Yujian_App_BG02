@@ -147,7 +147,7 @@ object EvidenceZipExporterV2 {
             put("actual_renderer_path", diag?.actualRendererPath ?: "NOT_CAPTURED")
             put("ready_stage", diag?.readyStage ?: "NOT_CAPTURED")
             put("context_generation", diag?.generation ?: -1)
-            put("using_real_gles3", v2Presented && diag?.actualRendererPath == "TAB03_V2_GLES3")
+            put("using_real_gles3", v2Presented && diag.actualRendererPath == "TAB03_V2_GLES3")
             put("evidence_basis", "GL-thread diagnostic snapshot; selection alone is not evidence")
         }.toString(2)
         entries["04_RENDER_GRAPH/executed_passes.json"] = renderer?.meshStatistics()?.get("executed_passes")?.let {
@@ -272,7 +272,7 @@ object EvidenceZipExporterV2 {
             "02_DEVICE/gpu_capabilities.json (glGetString on GL thread)",
         )
         val g05G09 = gate(
-            if (v2Presented && diag?.uniformBindingErrors?.isEmpty() == true) "PENDING_REVIEW"
+            if (v2Presented && diag.uniformBindingErrors.isEmpty()) "PENDING_REVIEW"
             else "NOT_RUN",
             "04_RENDER_GRAPH/shader_compile_status.json; 05_VISUAL_CAPTURE/capture_manifest.json",
         )

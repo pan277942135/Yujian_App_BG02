@@ -10,6 +10,7 @@ import android.os.HandlerThread
 import android.os.Looper
 import android.util.AttributeSet
 import android.view.PixelCopy
+import androidx.core.graphics.createBitmap
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
@@ -354,6 +355,8 @@ class WaterGLSurfaceView @JvmOverloads constructor(
     fun beginCaptureSession() {
         inCaptureSession = true
     }
+
+    fun isInCaptureSession(): Boolean = inCaptureSession
 
     fun endCaptureSessionAndRestore(onDone: () -> Unit) {
         if (destroyed) {
@@ -758,17 +761,20 @@ class WaterGLSurfaceView @JvmOverloads constructor(
         // fails or API < 26, but explicitly distinguish PIXELCOPY_SURFACE vs GL_READBACK_BACKUP.
         val readbackBmp = readGlFramebufferBitmap(w, h)
         val hnd = getOrCreateVerifyHandler()
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isAttachedToWindow && hnd != null && width > 1 && height > 1) {
-            val surfaceBmp = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val viewW = width
+        val viewH = height
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isAttachedToWindow && hnd != null && viewW > 1 && viewH > 1) {
+            var surfaceBmp: Bitmap? = null
             try {
+                val copyTarget = createBitmap(viewW, viewH).also { surfaceBmp = it }
                 PixelCopy.request(
                     this,
-                    surfaceBmp,
+                    copyTarget,
                     { result ->
                         if (result == PixelCopy.SUCCESS) {
                             readbackBmp?.recycle()
                             validateAndEncodeCaptureBitmap(
-                                bmp = surfaceBmp,
+                                bmp = copyTarget,
                                 spec = spec,
                                 meta = meta,
                                 captureSource = CAPTURE_SOURCE_PIXELCOPY_SURFACE,
@@ -779,7 +785,7 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                                 callback = callback,
                             )
                         } else {
-                            surfaceBmp.recycle()
+                            copyTarget.recycle()
                             if (readbackBmp != null) {
                                 validateAndEncodeCaptureBitmap(
                                     bmp = readbackBmp,
@@ -811,7 +817,7 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                     hnd,
                 )
             } catch (t: Throwable) {
-                surfaceBmp.recycle()
+                surfaceBmp?.let { if (!it.isRecycled) it.recycle() }
                 if (readbackBmp != null) {
                     hnd.post {
                         validateAndEncodeCaptureBitmap(
@@ -1037,11 +1043,12 @@ class WaterGLSurfaceView @JvmOverloads constructor(
             if (destroyed || handler == null || w <= 1 || h <= 1 || !isAttachedToWindow) {
                 callback(WaterScene3DRenderer.OutputEvidenceLevel.DRAW_SUBMITTED, "SURFACE_NOT_READY_${w}x${h}")
             } else {
-                val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                var bmp: Bitmap? = null
                 try {
+                    val verifyBmp = createBitmap(w, h).also { bmp = it }
                     PixelCopy.request(
                         this,
-                        bmp,
+                        verifyBmp,
                         { result ->
                             try {
                                 if (!destroyed) {
@@ -1052,7 +1059,7 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                                         )
                                     } else {
                                         val vr = SurfaceOutputImageValidator.validateBitmap(
-                                            bitmap = bmp,
+                                            bitmap = verifyBmp,
                                             metadata = metadata,
                                             profile = SurfaceOutputImageValidator.ValidationProfile.FULL_SCENE,
                                             requireLiveMetadata = true,
@@ -1071,13 +1078,13 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                                     }
                                 }
                             } finally {
-                                if (!bmp.isRecycled) bmp.recycle()
+                                if (!verifyBmp.isRecycled) verifyBmp.recycle()
                             }
                         },
                         handler,
                     )
                 } catch (t: Throwable) {
-                    if (!bmp.isRecycled) bmp.recycle()
+                    bmp?.let { if (!it.isRecycled) it.recycle() }
                     callback(
                         WaterScene3DRenderer.OutputEvidenceLevel.DRAW_SUBMITTED,
                         "PIXELCOPY_THROW_${t.javaClass.simpleName}",
@@ -1173,18 +1180,22 @@ fun WaterBackground3DHost(
             view.v1HostMounted = v1HostMounted
             view.installPixelCopyVerifier()
             view.setOutputVisible(outputVerified)
-            view.setSceneTimeFreeze(frozenTimeSeconds)
             view.params = params
-            view.queueEvent {
-                params.applyTo(view.renderer3d.scene)
-                view.renderer3d.debugMode = debugMode
-                view.renderer3d.volumetricEnabled = params.volumetricEnabled
-                view.renderer3d.bubblesEnabled = params.bubblesEnabled
-                if (kotlin.math.abs(view.renderer3d.volumetricScale - params.volumetricScale) > 0.01f) {
-                    view.renderer3d.volumetricScale = params.volumetricScale
+            if (!view.isInCaptureSession()) {
+                view.setSceneTimeFreeze(frozenTimeSeconds)
+                view.queueEvent {
+                    params.applyTo(view.renderer3d.scene)
+                    view.renderer3d.debugMode = debugMode
+                    view.renderer3d.volumetricEnabled = params.volumetricEnabled
+                    view.renderer3d.bubblesEnabled = params.bubblesEnabled
+                    if (kotlin.math.abs(view.renderer3d.volumetricScale - params.volumetricScale) > 0.01f) {
+                        view.renderer3d.volumetricScale = params.volumetricScale
+                    }
+                    if (paused) view.renderer3d.scene.clock.pause(System.nanoTime())
+                    else view.renderer3d.scene.clock.resume(System.nanoTime())
                 }
-                if (paused) view.renderer3d.scene.clock.pause(System.nanoTime())
-                else view.renderer3d.scene.clock.resume(System.nanoTime())
+            } else {
+                view.frozenTimeRequested = frozenTimeSeconds
             }
         },
     )

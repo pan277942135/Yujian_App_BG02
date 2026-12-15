@@ -112,7 +112,7 @@ class EvidenceCaptureClosureTest {
         val results = ctrl.runAll(onValidFrameWait = { _, cb -> cb(true) }, onProgress = { _, _ -> })
         assertTrue("captured", results.all { it.status == "CAPTURED" })
         assertEquals(15, ctrl.capturedBytes(results).size)
-        assertTrue(results.all { it.sha256 != null && it.sha256!!.length == 64 })
+        assertTrue(results.all { it.sha256?.length == 64 })
     }
 
     // ---------- Identity / statistics / G00-G11 ----------

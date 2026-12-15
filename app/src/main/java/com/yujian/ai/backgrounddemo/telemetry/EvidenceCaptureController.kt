@@ -137,8 +137,8 @@ class EvidenceCaptureController(
                 state = State.VALIDATE_IMAGE
 
                 val pngMagicOk = png != null && isPng(png)
-                val ihdrDims = if (pngMagicOk && png != null) SurfaceOutputImageValidator.readPngDimensions(png) else null
-                val validatorResult = if (pngMagicOk && png != null && imageValidator != null) {
+                val ihdrDims = if (pngMagicOk) SurfaceOutputImageValidator.readPngDimensions(png) else null
+                val validatorResult = if (pngMagicOk && imageValidator != null) {
                     imageValidator.invoke(spec, png, meta)
                 } else null
 
@@ -153,7 +153,7 @@ class EvidenceCaptureController(
                         valid -> "CAPTURED"
                         else -> "INVALID_IMAGE"
                     },
-                    sha256 = if (valid && png != null) sha256(png) else null,
+                    sha256 = if (valid) sha256(png) else null,
                     width = resolvedW,
                     height = resolvedH,
                     reason = when {

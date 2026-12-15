@@ -18,7 +18,7 @@ class GeometryMathTest {
     }
 
     @Test
-    fun `perspective * lookAt round trips world point through ndc and back`() {
+    fun `perspective times lookAt round trips world point through ndc and back`() {
         val cam = WaterCamera3D(
             WaterCameraConfig(aspect = 1080f / 2400f, eye = Vec3(0f, -1f, 12f), target = Vec3(0f, 0f, 0f))
         )

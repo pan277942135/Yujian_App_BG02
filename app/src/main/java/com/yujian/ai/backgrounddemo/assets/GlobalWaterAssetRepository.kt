@@ -142,7 +142,6 @@ object GlobalWaterAssetRepository {
         val opts = BitmapFactory.Options().apply {
             inSampleSize = sampleSize
             inScaled = false
-            inDither = false
             inPreferredConfig = Bitmap.Config.ARGB_8888
         }
         val bitmap = requireNotNull(BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)) {

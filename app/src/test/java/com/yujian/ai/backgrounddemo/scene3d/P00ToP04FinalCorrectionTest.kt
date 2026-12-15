@@ -106,7 +106,7 @@ class P00ToP04FinalCorrectionTest {
             for (x in 0 until w) {
                 val fy = y.toFloat() / h
                 val fx = x.toFloat() / w
-                val r = (22 + 70 * kotlin.math.sin(fx * 12f).toFloat().coerceAtLeast(0f)).toInt()
+                val r = (22 + 70 * kotlin.math.sin(fx * 12f).coerceAtLeast(0f)).toInt()
                 val g = (98 + 100 * (1f - fy)).toInt()
                 val b = (155 + 75 * (1f - fy)).toInt()
                 bmp.setPixel(x, y, Color.argb(255, r, g, b))
