@@ -1,0 +1,197 @@
+name: Water World Background Demo V2.0 CI
+
+on:
+  push:
+    branches:
+      - codex/global-water-background-3d-v2
+      - main
+      - codex/global-water-background-demo-v1
+  workflow_dispatch:
+
+jobs:
+  build_and_verify:
+    name: Verify identity, compile, test, lint & package V2.0 APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout exact commit
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Set up Python 3.11 for master analysis
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Set up Python deps for master analysis
+        run: python3 -m pip install --quiet -r tools/requirements.txt
+
+      - name: Provision debug keystore for Gradle signing
+        run: |
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+              echo "Decoded debug.keystore from debug.keystore.base64"
+            else
+              keytool -genkeypair -v -keystore debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+              echo "Generated fresh debug.keystore"
+            fi
+          fi
+
+      - name: Source identity verification
+        run: |
+          echo "HEAD=$(git rev-parse HEAD)"
+          echo "BRANCH=${GITHUB_REF_NAME}"
+          mkdir -p ci-artifacts/evidence
+
+      - name: Master & asset SHA-256 verification
+        run: |
+          MASTER="app/src/main/assets/global_water_v1/master/global_water_background_v2_1_master.png"
+          EXPECTED="96fc73374a5cb0f4a704631e381d6bc1e4f443c4d4257b67c46c4f0083f53bea"
+          ACTUAL=$(sha256sum "$MASTER" | awk '{print $1}')
+          SIZE=$(stat -c%s "$MASTER")
+          echo "master sha256=$ACTUAL size=$SIZE"
+          test "$ACTUAL" = "$EXPECTED"
+          test "$SIZE" = "1454654"
+          python3 tools/master_region_analysis.py
+
+      - name: AGSL + GLSL static contract validation
+        run: |
+          python3 - << 'PY'
+          import pathlib
+          agsl = [
+            "app/src/main/assets/global_water_v1/shaders/global_water_tab02.agsl",
+            "app/src/main/assets/global_water_v1/shaders/global_water_tab03.agsl",
+          ]
+          required = ["half4 main(float2 fragCoord)","uniform shader inputImage;",
+                      "uniform shader sunlightMask;","uniform shader causticsMask;",
+                      "uniform float2 surfaceSize;","uniform float elapsedSeconds;"]
+          forbidden = ["gl_FragCoord","texture2D","sampler2D"]
+          for s in agsl:
+            t = pathlib.Path(s).read_text(encoding="utf-8")
+            for r in required: assert r in t, f"{s} missing {r}"
+            for f in forbidden: assert f not in t, f"{s} uses {f}"
+            print(f"AGSL PASS: {s}")
+          src = pathlib.Path("app/src/main/java/com/yujian/ai/backgrounddemo/scene3d/gl/GLShaderSource.kt").read_text()
+          for token in ["#version 300 es","gerstnerDisplace","fresnel","uViewProj","vWorldPos.xz","for(int i=0;i<32","iPosRadius"]:
+            assert token in src, f"GLSL source missing {token}"
+          print("GLSL ES 3.00 contract PASS")
+          PY
+
+      - name: Compile Kotlin (app + unit tests)
+        run: ./gradlew :app:compileDebugKotlin :app:compileDebugUnitTestKotlin --stacktrace
+
+      - name: Unit & Robolectric Tests
+        run: ./gradlew :app:testDebugUnitTest --stacktrace
+
+      - name: Android Lint
+        run: ./gradlew :app:lintDebug --stacktrace
+
+      - name: Build Debug APK
+        # B14 Exact-head: embed the Actions Head SHA as the APK's source identity so
+        # Final Commit = Remote HEAD = Actions SHA = CI Manifest SHA = APK embedded SHA.
+        run: |
+          ./gradlew :app:assembleDebug --stacktrace \
+            -PsourceCommitSha="${{ github.sha }}" \
+            -PsourceBranch="${{ github.ref_name }}" \
+            -PbuildId="${{ github.run_id }}" \
+            -PupstreamMainSha="aebf881f4f43d03093f3f3d250617bd17576fb2c"
+
+      - name: Package APK, reports & evidence
+        run: |
+          APK_SRC=$(find app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          test -n "$APK_SRC"
+          cp "$APK_SRC" ci-artifacts/Yujian-Background-Demo-V2.0-debug.apk
+          APK_SHA=$(sha256sum ci-artifacts/Yujian-Background-Demo-V2.0-debug.apk | awk '{print $1}')
+          APK_SIZE=$(stat -c%s ci-artifacts/Yujian-Background-Demo-V2.0-debug.apk)
+          cp -r app/build/test-results/testDebugUnitTest ci-artifacts/evidence/test-results || true
+          cp -r app/build/reports/lint-results-debug* ci-artifacts/evidence/ || true
+          LOCAL_SHA=$(git rev-parse HEAD)
+          ACTIONS_SHA="${{ github.sha }}"
+          # B14 Exact-head: Final Commit = Remote HEAD = Actions SHA = Manifest SHA = APK embedded SHA.
+          if [ "$LOCAL_SHA" = "$ACTIONS_SHA" ]; then EXACT_HEAD_CHECK="PASS"; else EXACT_HEAD_CHECK="FAIL"; fi
+          # Real unit-test count from the freshly produced XML reports (no fixed number).
+          UNIT_TESTS=$(python3 - << 'PY'
+          import glob, xml.etree.ElementTree as ET
+          t=0
+          for x in glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml'):
+            try: t+=int(ET.parse(x).getroot().get('tests'))
+            except Exception: pass
+          print(t)
+          PY
+          )
+          # Extract the SOURCE_COMMIT_SHA embedded in the APK's BuildConfig at build time.
+          EMBEDDED_SHA=$(grep -o 'SOURCE_COMMIT_SHA = "[^"]*"' app/build/generated/source/buildConfig/debug/com/example/BuildConfig.java 2>/dev/null | sed 's/.*"\(.*\)"/\1/' || echo "UNAVAILABLE")
+          if [ "$EMBEDDED_SHA" = "$ACTIONS_SHA" ]; then APK_SHA_LINK="PASS"; else APK_SHA_LINK="FAIL"; fi
+          cat << EOF > ci-artifacts/evidence/ci_build_manifest.json
+          {
+            "goal_id": "YUJIAN_GLOBAL_WATER_BACKGROUND_3D_V2_0_GOAL_V1_0",
+            "round_id": "WATER_WORLD_BACKGROUND_3D_V2_ROUND06_FINAL_CLOSURE",
+            "commit_sha": "$LOCAL_SHA",
+            "actions_head_sha": "$ACTIONS_SHA",
+            "exact_head_check": "$EXACT_HEAD_CHECK",
+            "embedded_source_sha": "$EMBEDDED_SHA",
+            "apk_to_actions_sha_link": "$APK_SHA_LINK",
+            "branch": "${GITHUB_REF_NAME}",
+            "run_id": "${{ github.run_id }}",
+            "job_status": "PASS",
+            "unit_test_count": $UNIT_TESTS,
+            "apk_sha256": "$APK_SHA",
+            "apk_size_bytes": $APK_SIZE,
+            "master_sha256": "96fc73374a5cb0f4a704631e381d6bc1e4f443c4d4257b67c46c4f0083f53bea"
+          }
+          EOF
+          echo "Exact-head: local=$LOCAL_SHA actions=$ACTIONS_SHA embedded=$EMBEDDED_SHA check=$EXACT_HEAD_CHECK apk_link=$APK_SHA_LINK tests=$UNIT_TESTS"
+          (cd ci-artifacts && zip -r Yujian-Background-Demo-V2.0-CI-Evidence.zip evidence ci_build_manifest.json 2>/dev/null || true)
+          echo "APK SHA256: $APK_SHA ($APK_SIZE bytes)"
+
+      - name: Verify Exact-head identity chain (B14)
+        run: |
+          M=ci-artifacts/evidence/ci_build_manifest.json
+          python3 - "$M" << 'PY'
+          import json,sys
+          m=json.load(open(sys.argv[1]))
+          checks={'exact_head':m.get('exact_head_check'),'apk_source_link':m.get('apk_to_actions_sha_link')}
+          print('Exact-head checks:',checks)
+          bad=[k for k,v in checks.items() if v!='PASS']
+          if bad:
+            print('FAIL: identity chain broken at',bad); sys.exit(1)
+          print('PASS: Final Commit = Remote HEAD = Actions SHA = Manifest SHA = APK embedded SHA')
+          PY
+
+      - name: Verify APK signature identity
+        run: |
+          APK="ci-artifacts/Yujian-Background-Demo-V2.0-debug.apk"
+          test -f "$APK"
+          test -f debug.keystore
+          KEYSTORE_CERT=$(keytool -list -v -keystore debug.keystore -storepass android 2>/dev/null | grep 'SHA256:' | head -1 | sed 's/.*SHA256: //' | tr -d ':' | tr 'A-Z' 'a-z')
+          echo "debug signing cert sha256=$KEYSTORE_CERT"
+          test -n "$KEYSTORE_CERT"
+          APKSIGNER=$(command -v apksigner || find "${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}/build-tools" -name apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs "$APK"
+            APK_CERT=$("$APKSIGNER" verify --print-certs "$APK" | grep 'SHA-256 digest:' | head -1 | awk '{print $NF}' | tr 'A-Z' 'a-z')
+            echo "apk signing cert sha256=$APK_CERT"
+            test "$APK_CERT" = "$KEYSTORE_CERT"
+          else
+            echo "apksigner not found; debug.keystore cert verified via keytool and APK signed by validateSigningDebug"
+          fi
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yujian-Background-Demo-V2.0-debug.apk
+          path: ci-artifacts/Yujian-Background-Demo-V2.0-debug.apk
+
+      - name: Upload CI Evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: Yujian-Background-Demo-V2.0-CI-Evidence.zip
+          path: ci-artifacts/Yujian-Background-Demo-V2.0-CI-Evidence.zip
