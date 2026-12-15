@@ -20,6 +20,7 @@ object SurfaceOutputImageValidator {
 
     enum class ValidationProfile {
         FULL_SCENE,
+        PURE_3D_DEFAULT,     // 05_TAB03_V2_DEFAULT: requires ALL 6 real 3D passes
         SPARSE_OR_LINE,      // WIREFRAME
         SCATTER_ONLY,        // VOLUME_LIGHT_ONLY (black clear + glowing beams)
     }
@@ -30,6 +31,13 @@ object SurfaceOutputImageValidator {
         val surfaceGeneration: Int,
         val frameId: Long,
         val executedPasses: List<String>,
+        val expectedHostInstanceId: Long? = null,
+        val expectedContextGeneration: Int? = null,
+        val expectedSurfaceGeneration: Int? = null,
+        val minFrameId: Long? = null,
+        val glError: Int = 0,
+        val readyStage: String? = null,
+        val captureSource: String = "PIXELCOPY_SURFACE",
     ) {
         fun isLive(): Boolean =
             hostInstanceId > 0L &&
@@ -37,6 +45,59 @@ object SurfaceOutputImageValidator {
                 surfaceGeneration > 0 &&
                 frameId > 0L &&
                 executedPasses.isNotEmpty()
+
+        fun validateForProfile(profile: ValidationProfile): String? {
+            if (!isLive()) return "STALE_OR_EMPTY_RENDER_METADATA"
+            if (readyStage == "FAILED" || readyStage == "RELEASED") {
+                return "RENDERER_IN_TERMINAL_STAGE_$readyStage"
+            }
+            if (glError != 0) {
+                return "NON_ZERO_GL_ERROR_0x${Integer.toHexString(glError)}"
+            }
+            val expHost = expectedHostInstanceId
+            if (expHost != null && expHost > 0L && hostInstanceId != expHost) {
+                return "HOST_INSTANCE_MISMATCH_${hostInstanceId}_vs_${expHost}"
+            }
+            val expCtx = expectedContextGeneration
+            if (expCtx != null && expCtx > 0 && contextGeneration != expCtx) {
+                return "CONTEXT_GENERATION_MISMATCH_${contextGeneration}_vs_${expCtx}"
+            }
+            val expSurf = expectedSurfaceGeneration
+            if (expSurf != null && expSurf > 0 && surfaceGeneration != expSurf) {
+                return "SURFACE_GENERATION_MISMATCH_${surfaceGeneration}_vs_${expSurf}"
+            }
+            val minF = minFrameId
+            if (minF != null && minF > 0L && frameId < minF) {
+                return "STALE_FRAME_ID_${frameId}_lt_${minF}"
+            }
+            return when (profile) {
+                ValidationProfile.PURE_3D_DEFAULT -> {
+                    val missing = WaterScene3DRenderer.CANONICAL_6_PASSES.filterNot { executedPasses.contains(it) }
+                    if (missing.isNotEmpty()) {
+                        "MISSING_6_PASSES_FOR_PURE_3D_DEFAULT:${missing.joinToString(",")}"
+                    } else null
+                }
+                ValidationProfile.FULL_SCENE -> {
+                    val hasPrimary3d = executedPasses.any {
+                        it == "SURFACE_GEOMETRY" || it == "FLOOR_GEOMETRY" ||
+                            it == "CAUSTICS" || it == "SURFACE_OPTICS"
+                    }
+                    if (!hasPrimary3d) "MISSING_PRIMARY_3D_SCENE_PASS" else null
+                }
+                ValidationProfile.SPARSE_OR_LINE -> {
+                    if (!executedPasses.contains("DEBUG_WIREFRAME_LINES")) {
+                        "MISSING_WIREFRAME_PASS_IN_METADATA"
+                    } else null
+                }
+                ValidationProfile.SCATTER_ONLY -> {
+                    if (!executedPasses.contains("VOLUMETRIC_LIGHT") ||
+                        !executedPasses.contains("DEPTH_AWARE_COMPOSITE")
+                    ) {
+                        "MISSING_VOLUMETRIC_SCATTER_PASSES_IN_METADATA"
+                    } else null
+                }
+            }
+        }
     }
 
     data class ValidationResult(
@@ -54,6 +115,7 @@ object SurfaceOutputImageValidator {
     )
 
     fun profileForShot(shotName: String): ValidationProfile = when {
+        shotName == "05_TAB03_V2_DEFAULT" -> ValidationProfile.PURE_3D_DEFAULT
         shotName.contains("WIREFRAME") -> ValidationProfile.SPARSE_OR_LINE
         shotName.contains("VOLUME_LIGHT_ONLY") -> ValidationProfile.SCATTER_ONLY
         else -> ValidationProfile.FULL_SCENE
@@ -63,6 +125,7 @@ object SurfaceOutputImageValidator {
         bitmap: Bitmap?,
         metadata: RenderMetadata? = null,
         profile: ValidationProfile = ValidationProfile.FULL_SCENE,
+        requireLiveMetadata: Boolean = false,
     ): ValidationResult {
         if (bitmap == null || bitmap.isRecycled) {
             return invalid("BITMAP_NULL_OR_RECYCLED", 0, 0)
@@ -74,13 +137,14 @@ object SurfaceOutputImageValidator {
         }
         val pixels = IntArray(w * h)
         bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
-        return validatePixels(pixels, w, h, metadata, profile)
+        return validatePixels(pixels, w, h, metadata, profile, requireLiveMetadata)
     }
 
     fun validatePngBytes(
         pngBytes: ByteArray?,
         metadata: RenderMetadata? = null,
         profile: ValidationProfile = ValidationProfile.FULL_SCENE,
+        requireLiveMetadata: Boolean = false,
     ): ValidationResult {
         if (pngBytes == null || !hasPngHeader(pngBytes)) {
             return invalid("INVALID_PNG_HEADER", 0, 0)
@@ -92,7 +156,7 @@ object SurfaceOutputImageValidator {
             null
         } ?: return invalid("PNG_DECODE_FAILED", 0, 0)
         return try {
-            validateBitmap(bmp, metadata, profile)
+            validateBitmap(bmp, metadata, profile, requireLiveMetadata)
         } finally {
             bmp.recycle()
         }
@@ -104,12 +168,20 @@ object SurfaceOutputImageValidator {
         height: Int,
         metadata: RenderMetadata? = null,
         profile: ValidationProfile = ValidationProfile.FULL_SCENE,
+        requireLiveMetadata: Boolean = false,
     ): ValidationResult {
         if (width < 8 || height < 8 || pixels.size < width * height) {
             return invalid("INVALID_PIXEL_BUFFER_${width}x${height}", width, height)
         }
-        if (metadata != null && !metadata.isLive()) {
-            return invalid("STALE_OR_EMPTY_RENDER_METADATA", width, height)
+        if (metadata == null) {
+            if (requireLiveMetadata) {
+                return invalid("MISSING_RENDER_METADATA", width, height)
+            }
+        } else {
+            val metaError = metadata.validateForProfile(profile)
+            if (metaError != null) {
+                return invalid(metaError, width, height)
+            }
         }
 
         // Dense 24x24 (or finer) grid sampling across the full viewport for bounded O(1) cost.

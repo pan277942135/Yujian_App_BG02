@@ -334,9 +334,13 @@ object EvidenceZipExporterV2 {
     ): G12GateDecision {
         val layerReport = snapshot.independentLayerReport
         val texReport = snapshot.textureSourceReport
+        val auditStatus = (texReport["audit_status"] as? String)
+            ?: (layerReport["audit_status"] as? String)
+            ?: snapshot.diagnostic.staticResourceAuditStatus
 
         // Explicit violation of zero-static-plate contract -> FAILED immediately.
         if (layerReport["static_plate_sampled"] == true ||
+            auditStatus == "STATIC_RESOURCE_SAMPLED" ||
             (texReport.isNotEmpty() && texReport["static_background_image"] != "NOT_SAMPLED")
         ) {
             return G12GateDecision("FAILED", "STATIC_PLATE_SAMPLED_IN_V2_COMPOSITION", false)
@@ -369,35 +373,106 @@ object EvidenceZipExporterV2 {
             return G12GateDecision("FAILED", "PURE_3D_SCREENSHOT_REJECTED: ${pure3dInvalidReason ?: "INVALID_IMAGE"}", false)
         }
 
-        // Host / context / diagnostic identity consistency check.
-        val diagGen = snapshot.diagnostic.generation
-        if (snapshot.contextGeneration <= 0 || snapshot.surfaceGeneration <= 0 ||
-            snapshot.frameId <= 0L || diagGen != snapshot.contextGeneration
+        // Renderer health, GL errors, and init failure zero-false-positive checks.
+        if (snapshot.actualRenderer != "TAB03_V2_GLES3" ||
+            snapshot.readyStage == "FAILED" ||
+            snapshot.diagnostic.readyStage == "FAILED" ||
+            snapshot.initFailure != null ||
+            snapshot.diagnostic.initFailure != null ||
+            snapshot.diagnostic.glError != 0 ||
+            snapshot.diagnostic.uniformBindingErrors.isNotEmpty()
         ) {
             return G12GateDecision(
                 "FAILED",
-                "IDENTITY_MISMATCH_ctx=${snapshot.contextGeneration}_diag=${diagGen}_frame=${snapshot.frameId}",
+                "RENDERER_NOT_HEALTHY_renderer=${snapshot.actualRenderer}_stage=${snapshot.readyStage}_gl=0x${Integer.toHexString(snapshot.diagnostic.glError)}",
                 false,
             )
         }
-        if (pureShotMeta != null) {
-            val shotCtx = (pureShotMeta["context_generation"] as? Number)?.toInt() ?: snapshot.contextGeneration
-            val shotHost = (pureShotMeta["host_instance_id"] as? Number)?.toLong() ?: snapshot.hostInstanceId
-            if (shotCtx != snapshot.contextGeneration ||
-                (shotHost > 0L && snapshot.hostInstanceId > 0L && shotHost != snapshot.hostInstanceId)
-            ) {
-                return G12GateDecision(
-                    "FAILED",
-                    "SCREENSHOT_IDENTITY_MISMATCH_shotCtx=${shotCtx}_snapCtx=${snapshot.contextGeneration}_shotHost=${shotHost}_snapHost=${snapshot.hostInstanceId}",
-                    false,
-                )
-            }
+
+        // Host / context / surface / frame / diagnostic identity consistency check.
+        val diagGen = snapshot.diagnostic.generation
+        val diagSurfGen = snapshot.diagnostic.surfaceOutputGeneration
+        if (snapshot.hostInstanceId <= 0L || snapshot.contextGeneration <= 0 || snapshot.surfaceGeneration <= 0 ||
+            snapshot.frameId <= 0L || diagGen != snapshot.contextGeneration ||
+            (diagSurfGen > 0 && diagSurfGen != snapshot.surfaceGeneration)
+        ) {
+            return G12GateDecision(
+                "FAILED",
+                "IDENTITY_MISMATCH_host=${snapshot.hostInstanceId}_ctx=${snapshot.contextGeneration}_diag=${diagGen}_surf=${snapshot.surfaceGeneration}_diagSurf=${diagSurfGen}_frame=${snapshot.frameId}",
+                false,
+            )
         }
 
-        // All 6 real 3D passes must be recorded from actual GL draw calls.
+        // P0-03: Runtime static resource audit must have completed on the GL thread with no unexpected textures.
+        when (auditStatus) {
+            "AUDIT_COMPLETE_NO_STATIC" -> Unit
+            "AUDIT_INCOMPLETE" -> return G12GateDecision("FAILED", "STATIC_RESOURCE_AUDIT_INCOMPLETE", false)
+            else -> return G12GateDecision("NOT_RUN", "STATIC_RESOURCE_AUDIT_NOT_COMPLETE_${auditStatus}", false)
+        }
+
+        // P0-04: Shot metadata in manifest is strictly required for 05_TAB03_V2_DEFAULT — NO fallback!
+        if (pureShotMeta == null) {
+            return G12GateDecision("FAILED", "PURE_3D_SHOT_MISSING_FROM_MANIFEST", false)
+        }
+        if (recordedShotStatus != "CAPTURED") {
+            return G12GateDecision("FAILED", "PURE_3D_SHOT_STATUS_${recordedShotStatus ?: "MISSING"}", false)
+        }
+        val shotCtx = (pureShotMeta["context_generation"] as? Number)?.toInt() ?: -1
+        val shotHost = (pureShotMeta["host_instance_id"] as? Number)?.toLong() ?: -1L
+        if (shotCtx <= 0 || shotCtx != snapshot.contextGeneration ||
+            shotHost <= 0L || shotHost != snapshot.hostInstanceId
+        ) {
+            return G12GateDecision(
+                "FAILED",
+                "SCREENSHOT_IDENTITY_MISMATCH_shotCtx=${shotCtx}_snapCtx=${snapshot.contextGeneration}_shotHost=${shotHost}_snapHost=${snapshot.hostInstanceId}",
+                false,
+            )
+        }
+        val shotSurf = (pureShotMeta["surface_generation"] as? Number)?.toInt() ?: -1
+        if (shotSurf <= 0 || shotSurf != snapshot.surfaceGeneration) {
+            return G12GateDecision(
+                "FAILED",
+                "SCREENSHOT_SURFACE_GENERATION_MISMATCH_shotSurf=${shotSurf}_snapSurf=${snapshot.surfaceGeneration}",
+                false,
+            )
+        }
+        val shotFrame = (pureShotMeta["frame_id"] as? Number)?.toLong() ?: -1L
+        if (shotFrame <= 0L) {
+            return G12GateDecision("FAILED", "SCREENSHOT_INVALID_FRAME_ID_${shotFrame}", false)
+        }
+        val shotPasses = (pureShotMeta["executed_passes"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+        val missingPasses = canonical6Layers.filterNot { shotPasses.contains(it) }
+        if (missingPasses.isNotEmpty()) {
+            return G12GateDecision(
+                "FAILED",
+                "SCREENSHOT_MISSING_6_3D_PASSES:${missingPasses.joinToString(",")}",
+                false,
+            )
+        }
+        val captureSource = (pureShotMeta["capture_source"] as? String) ?: "NONE"
+        if (captureSource != "PIXELCOPY_SURFACE") {
+            return G12GateDecision(
+                "FAILED",
+                "CAPTURE_SOURCE_NOT_SURFACE_PIXELCOPY:$captureSource",
+                false,
+            )
+        }
+        val recordedSha = (pureShotMeta["sha256"] as? String)?.trim().orEmpty()
+        val actualSha = sha256(rawPurePng)
+        if (recordedSha.isEmpty() || !recordedSha.equals(actualSha, ignoreCase = true)) {
+            return G12GateDecision(
+                "FAILED",
+                "SCREENSHOT_SHA256_MISMATCH_recorded=${recordedSha.ifEmpty { "NONE" }}_actual=${actualSha.take(12)}",
+                false,
+            )
+        }
+
+        // All 6 real 3D passes must be recorded from actual GL draw calls and verified output.
         val canonicalCount = canonical6Layers.count { layerReport[it] == true }
         val legacyCount = legacy6Layers.count { layerReport[it] == true }
-        if (!v2Presented || canonicalCount < canonical6Layers.size || legacyCount < legacy6Layers.size) {
+        if (!v2Presented || !snapshot.diagnostic.firstFrameOutputVerified ||
+            canonicalCount < canonical6Layers.size || legacyCount < legacy6Layers.size
+        ) {
             return G12GateDecision(
                 "FAILED",
                 "INCOMPLETE_3D_LAYERS_canonical=${canonicalCount}/6_legacy=${legacyCount}/6_v2Presented=$v2Presented",
@@ -504,8 +579,41 @@ object EvidenceZipExporterV2 {
             put("using_real_gles3", v2Presented && snapshot.actualRenderer == "TAB03_V2_GLES3")
             put("evidence_basis", "immutable GL-thread snapshot; selection alone is not evidence")
         }.toString(2)
+        val initFailure = snapshot.initFailure ?: d.initFailure
         entries["04_RENDER_GRAPH/executed_passes.json"] = JSONObject().put("passes", d.passOrder).toString(2)
-        entries["04_RENDER_GRAPH/uniform_binding_errors.json"] = JSONObject().put("errors", d.uniformBindingErrors).toString(2)
+        entries["04_RENDER_GRAPH/shader_compile_status.json"] = JSONObject().apply {
+            put("ready_stage", snapshot.readyStage)
+            put("shader_log", d.shaderLog)
+            put("program_compile_details", JSONObject(d.programCompileDetails))
+            put("optimized_out_uniforms", initFailure?.optimizedOutUniforms ?: d.optimizedOutUniforms)
+            if (initFailure != null) {
+                put("failed_program", initFailure.failedProgram)
+                put("shader_stage", initFailure.shaderStage)
+                put("shader_compile_status", JSONObject(initFailure.shaderCompileStatus))
+                put("program_link_status", JSONObject(initFailure.programLinkStatus))
+                put("program_link_log", initFailure.programLinkLog)
+            }
+        }.toString(2)
+        entries["04_RENDER_GRAPH/uniform_binding_errors.json"] = JSONObject().apply {
+            put("errors", d.uniformBindingErrors)
+            put("missing_required_uniforms", initFailure?.missingRequiredUniforms ?: emptyList<String>())
+            put("optimized_out_uniforms", initFailure?.optimizedOutUniforms ?: d.optimizedOutUniforms)
+            put("uniform_type_mismatches", initFailure?.uniformTypeMismatches ?: emptyList<String>())
+            put("contract_mismatches", initFailure?.contractMismatches ?: emptyList<String>())
+            put("active_uniforms", JSONObject(initFailure?.activeUniforms ?: emptyMap<String, Any>()))
+        }.toString(2)
+        entries["04_RENDER_GRAPH/init_failure_diagnostics.json"] = if (initFailure != null) {
+            JSONObject(initFailure.toJsonMap()).toString(2)
+        } else {
+            JSONObject().apply {
+                put("status", if (snapshot.readyStage == "FAILED") "FAILED_WITHOUT_INIT_FAILURE_RECORD" else "NONE")
+                put("ready_stage", snapshot.readyStage)
+                put("last_successful_stage", d.startupStall?.lastStage ?: snapshot.readyStage)
+                put("gl_error", d.glError)
+                put("context_generation", snapshot.contextGeneration)
+                put("source_sha", BuildConfig.SOURCE_COMMIT_SHA)
+            }.toString(2)
+        }
         entries["04_RENDER_GRAPH/effective_parameters.json"] = JSONObject(snapshot.effectiveParameters).toString(2)
 
         val layerReport = snapshot.independentLayerReport
@@ -537,40 +645,85 @@ object EvidenceZipExporterV2 {
         standardShots.forEach { name ->
             val bytes = snapshot.capturedPngs[name]
             val shotMeta = manifestShotMeta[name]
+            val isV2Shot = !V2EvidenceExportCoordinator.isV1OrMasterShot(name)
             val profile = com.yujian.ai.backgrounddemo.scene3d.gl.SurfaceOutputImageValidator.profileForShot(name)
+            val renderMeta = if (isV2Shot && snapshot.captureManifest.isNotEmpty()) {
+                shotMeta?.let { sm ->
+                    val shotHost = (sm["host_instance_id"] as? Number)?.toLong() ?: -1L
+                    val shotCtx = (sm["context_generation"] as? Number)?.toInt() ?: 0
+                    val shotSurf = (sm["surface_generation"] as? Number)?.toInt() ?: 0
+                    val shotFrame = (sm["frame_id"] as? Number)?.toLong() ?: 0L
+                    val passes = (sm["executed_passes"] as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+                    val capSrc = (sm["capture_source"] as? String) ?: "NONE"
+                    com.yujian.ai.backgrounddemo.scene3d.gl.SurfaceOutputImageValidator.RenderMetadata(
+                        hostInstanceId = shotHost,
+                        contextGeneration = shotCtx,
+                        surfaceGeneration = shotSurf,
+                        frameId = shotFrame,
+                        executedPasses = passes,
+                        expectedHostInstanceId = snapshot.hostInstanceId.takeIf { it > 0L },
+                        expectedContextGeneration = snapshot.contextGeneration.takeIf { it > 0 },
+                        expectedSurfaceGeneration = snapshot.surfaceGeneration.takeIf { it > 0 },
+                        glError = d.glError,
+                        readyStage = snapshot.readyStage,
+                        captureSource = capSrc,
+                    )
+                }
+            } else null
+            val requireMeta = isV2Shot && snapshot.captureManifest.isNotEmpty()
             val vr = if (bytes != null) {
                 com.yujian.ai.backgrounddemo.scene3d.gl.SurfaceOutputImageValidator.validatePngBytes(
                     pngBytes = bytes,
+                    metadata = renderMeta,
                     profile = profile,
+                    requireLiveMetadata = requireMeta,
                 )
             } else null
+            val actualBytesSha = if (bytes != null) sha256(bytes) else null
+            val recordedSha = (shotMeta?.get("sha256") as? String)?.trim()
+            val shaMismatch = bytes != null && !recordedSha.isNullOrEmpty() && recordedSha != "NONE" &&
+                !recordedSha.equals(actualBytesSha, ignoreCase = true)
 
-            if (bytes != null && vr?.valid == true) {
+            if (bytes != null && vr?.valid == true && !shaMismatch) {
                 binary["05_VISUAL_CAPTURE/$name.png"] = bytes
                 if (name == snapshot.independentCaptureShot) validPure3dPng = true
                 manifestArr.put(JSONObject().apply {
                     put("shot", name); put("status", "CAPTURED"); put("png_bytes", bytes.size)
                     put("width", vr.width); put("height", vr.height)
-                    put("source", "GPU_READBACK_OR_PIXELCOPY")
+                    val capSrc = (shotMeta?.get("capture_source") as? String)
+                        ?: if (isV2Shot) "NONE" else "WINDOW_PIXELCOPY"
+                    put("capture_source", capSrc)
+                    put("source", capSrc)
                     put("reason", vr.reason)
-                    put("host_instance_id", (shotMeta?.get("host_instance_id") as? Number)?.toLong() ?: snapshot.hostInstanceId)
-                    put("context_generation", (shotMeta?.get("context_generation") as? Number)?.toInt() ?: snapshot.contextGeneration)
-                    put("surface_generation", (shotMeta?.get("surface_generation") as? Number)?.toInt() ?: snapshot.surfaceGeneration)
-                    put("frame_id", (shotMeta?.get("frame_id") as? Number)?.toLong() ?: snapshot.frameId)
+                    if (isV2Shot) {
+                        put("host_instance_id", (shotMeta?.get("host_instance_id") as? Number)?.toLong() ?: -1L)
+                        put("context_generation", (shotMeta?.get("context_generation") as? Number)?.toInt() ?: 0)
+                        put("surface_generation", (shotMeta?.get("surface_generation") as? Number)?.toInt() ?: 0)
+                        put("frame_id", (shotMeta?.get("frame_id") as? Number)?.toLong() ?: 0L)
+                        put("executed_passes", (shotMeta?.get("executed_passes") as? List<*>) ?: emptyList<String>())
+                    } else {
+                        put("host_instance_id", -1L)
+                        put("context_generation", 0)
+                        put("surface_generation", 0)
+                        put("frame_id", 0L)
+                    }
                     put("seed", snapshot.seed)
-                    put("sha256", sha256(bytes))
+                    put("sha256", actualBytesSha)
                 })
             } else {
                 val recordedStatus = shotMeta?.get("status") as? String
                 val status = when {
+                    shaMismatch -> "INVALID_IMAGE"
                     vr != null -> "INVALID_IMAGE"
                     recordedStatus == "INVALID_IMAGE" -> "INVALID_IMAGE"
                     else -> "NOT_CAPTURED"
                 }
                 if (status == "INVALID_IMAGE") invalidCount++
-                val reason = vr?.reason
-                    ?: (shotMeta?.get("reason") as? String)
-                    ?: "NO_GPU_RUNTIME_CAPTURE_IN_THIS_SESSION"
+                val reason = when {
+                    shaMismatch -> "SCREENSHOT_SHA256_MISMATCH"
+                    vr != null -> vr.reason
+                    else -> (shotMeta?.get("reason") as? String) ?: "NO_GPU_RUNTIME_CAPTURE_IN_THIS_SESSION"
+                }
                 if (name == snapshot.independentCaptureShot && status == "INVALID_IMAGE") {
                     pure3dInvalidReason = reason
                 }
@@ -578,6 +731,7 @@ object EvidenceZipExporterV2 {
                     put("shot", name)
                     put("status", status)
                     put("reason", reason)
+                    put("capture_source", (shotMeta?.get("capture_source") as? String) ?: "NONE")
                     put("width", vr?.width ?: ((shotMeta?.get("width") as? Number)?.toInt() ?: 0))
                     put("height", vr?.height ?: ((shotMeta?.get("height") as? Number)?.toInt() ?: 0))
                 }.toString(2)
@@ -585,12 +739,13 @@ object EvidenceZipExporterV2 {
                     put("shot", name)
                     put("status", status)
                     put("reason", reason)
+                    put("capture_source", (shotMeta?.get("capture_source") as? String) ?: "NONE")
                 })
             }
         }
-        val pure3dFlag = !snapshot.v1HostMounted &&
-            (snapshot.staticBackgroundParticipation == "DISABLED_DIAGNOSTIC" ||
-                snapshot.staticBackgroundParticipation == "NONE_V2_EXCLUSIVE")
+        val g12Decision = evaluateG12Gate(snapshot, v2Presented, validPure3dPng, pure3dInvalidReason, manifestShotMeta)
+        val pure3dFlag = g12Decision.technicalChecksPassed &&
+            (g12Decision.status == "PENDING_REVIEW" || g12Decision.status == "PASS")
         entries["05_VISUAL_CAPTURE/capture_manifest.json"] = JSONObject().apply {
             put("expected_standard_shots", standardShots.size)
             put("captured_count", standardShots.count { binary.containsKey("05_VISUAL_CAPTURE/$it.png") })
@@ -598,8 +753,10 @@ object EvidenceZipExporterV2 {
             put("capture_method", snapshot.captureManifest.getOrElse("method") { "NONE" })
             put("host_instance_id", snapshot.hostInstanceId)
             put("context_generation", snapshot.contextGeneration)
+            put("surface_generation", snapshot.surfaceGeneration)
             put("independent_3d_output_shot", snapshot.independentCaptureShot)
             put("independent_3d_output_is_pure_3d", pure3dFlag)
+            put("g12_status", g12Decision.status)
             put("shots", manifestArr)
         }.toString(2)
 
@@ -627,8 +784,22 @@ object EvidenceZipExporterV2 {
 
         entries["08_LOGS/renderer.log"] = recorder.jsonlSnapshot().joinToString("\n").ifEmpty { "NO_ENTRIES" }
         entries["08_LOGS/error.log"] = recorder.errorSnapshot().joinToString("\n").ifEmpty {
-            if (snapshot.readyStage == "FAILED") "V2_LIFECYCLE_FAILED: see 04_RENDER_GRAPH"
-            else "NO_RUNTIME_ERRORS"
+            if (initFailure != null) {
+                buildString {
+                    appendLine("V2_LIFECYCLE_FAILED: ${initFailure.failureReason}")
+                    appendLine("last_successful_stage=${initFailure.lastSuccessfulStage} failed_program=${initFailure.failedProgram} shader_stage=${initFailure.shaderStage}")
+                    appendLine("gl_error=0x${Integer.toHexString(initFailure.glError)} context_generation=${initFailure.contextGeneration} source_sha=${initFailure.sourceSha}")
+                    if (initFailure.shaderCompileLog.isNotBlank()) appendLine("shader_compile_log=${initFailure.shaderCompileLog}")
+                    if (initFailure.programLinkLog.isNotBlank()) appendLine("program_link_log=${initFailure.programLinkLog}")
+                    if (initFailure.missingRequiredUniforms.isNotEmpty()) appendLine("missing_required_uniforms=${initFailure.missingRequiredUniforms}")
+                    if (initFailure.uniformTypeMismatches.isNotEmpty()) appendLine("uniform_type_mismatches=${initFailure.uniformTypeMismatches}")
+                    if (initFailure.optimizedOutUniforms.isNotEmpty()) appendLine("optimized_out_uniforms=${initFailure.optimizedOutUniforms}")
+                }.trim()
+            } else if (snapshot.readyStage == "FAILED") {
+                "V2_LIFECYCLE_FAILED: ${d.startupStall?.reason ?: "see 04_RENDER_GRAPH/init_failure_diagnostics.json"}"
+            } else {
+                "NO_RUNTIME_ERRORS"
+            }
         }
 
         fun gate(status: String, evidence: String) = JSONObject().put("status", status).put("evidence", evidence)
@@ -644,7 +815,6 @@ object EvidenceZipExporterV2 {
         )
         val g05g09 = gate(if (v2Presented) "PENDING_REVIEW" else "NOT_RUN", "real GPU geometry/optics/occlusion needs device")
         val g10g11 = gate("NOT_RUN", "HUAWEI CMS-AL20 physical device + user visual acceptance")
-        val g12Decision = evaluateG12Gate(snapshot, v2Presented, validPure3dPng, pure3dInvalidReason, manifestShotMeta)
         entries["09_ACCEPTANCE/gate_results.json"] = JSONObject().apply {
             put("G00_BUILD_IDENTITY", g00); put("G01_ASSET_BASELINE", g01); put("G02_DEVICE", g02)
             put("G03_REAL_3D_GEOMETRY", g03); put("G04_GPU_RUNTIME", g04)

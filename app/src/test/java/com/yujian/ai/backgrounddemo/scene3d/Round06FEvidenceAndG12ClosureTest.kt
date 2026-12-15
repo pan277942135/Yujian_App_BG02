@@ -83,6 +83,7 @@ class Round06FEvidenceAndG12ClosureTest {
         "volumetric_light_layer" to true,
         "depth_aware_composite" to true,
         "static_plate_sampled" to false,
+        "audit_status" to "AUDIT_COMPLETE_NO_STATIC",
         "basis" to "executed_pass_list_GL_thread",
     )
 
@@ -163,7 +164,12 @@ class Round06FEvidenceAndG12ClosureTest {
                     contextGeneration = 1,
                     surfaceGeneration = 1,
                     frameId = 10L,
-                    executedPasses = listOf("SURFACE_GEOMETRY", "DEPTH_AWARE_COMPOSITE"),
+                    executedPasses = if (spec.name == "05_TAB03_V2_DEFAULT") {
+                        WaterScene3DRenderer.CANONICAL_6_PASSES
+                    } else {
+                        listOf("SURFACE_GEOMETRY", "DEPTH_AWARE_COMPOSITE")
+                    },
+                    captureSource = "PIXELCOPY_SURFACE",
                 )
                 return when (spec.name) {
                     "05_TAB03_V2_DEFAULT" -> EvidenceCaptureController.CapturedFrame(goodPng, meta)
@@ -178,7 +184,14 @@ class Round06FEvidenceAndG12ClosureTest {
             capturer = capturer,
             imageValidator = { spec, png, meta ->
                 val rm = meta?.let {
-                    SurfaceOutputImageValidator.RenderMetadata(it.hostInstanceId, it.contextGeneration, it.surfaceGeneration, it.frameId, it.executedPasses)
+                    SurfaceOutputImageValidator.RenderMetadata(
+                        hostInstanceId = it.hostInstanceId,
+                        contextGeneration = it.contextGeneration,
+                        surfaceGeneration = it.surfaceGeneration,
+                        frameId = it.frameId,
+                        executedPasses = it.executedPasses,
+                        captureSource = it.captureSource,
+                    )
                 }
                 SurfaceOutputImageValidator.validatePngBytes(png, rm, SurfaceOutputImageValidator.profileForShot(spec.name))
             },
@@ -300,13 +313,27 @@ class Round06FEvidenceAndG12ClosureTest {
     fun `F19 G12 returns PENDING_REVIEW when technically verified and PASS only with device visual approval`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val validPng = makeScenePngBytes()
+        val pngSha = java.security.MessageDigest.getInstance("SHA-256").digest(validPng)
+            .joinToString("") { "%02x".format(it) }
 
         val pendingSnap = buildSnapshot(
             participation = "NONE_V2_EXCLUSIVE",
             v1Mounted = false,
             pngs = mapOf("05_TAB03_V2_DEFAULT" to validPng),
             manifest = mapOf(
-                "shots" to listOf(mapOf("name" to "05_TAB03_V2_DEFAULT", "status" to "CAPTURED", "context_generation" to 2, "host_instance_id" to 8L)),
+                "shots" to listOf(
+                    mapOf(
+                        "name" to "05_TAB03_V2_DEFAULT",
+                        "status" to "CAPTURED",
+                        "context_generation" to 2,
+                        "host_instance_id" to 8L,
+                        "surface_generation" to 1,
+                        "frame_id" to 25L,
+                        "executed_passes" to WaterScene3DRenderer.CANONICAL_6_PASSES,
+                        "capture_source" to "PIXELCOPY_SURFACE",
+                        "sha256" to pngSha,
+                    ),
+                ),
             ),
         )
         val pendingZip = EvidenceZipExporterV2.exportImmutable(context, WaterLabTelemetryRecorder(), pendingSnap)
@@ -348,16 +375,22 @@ class Round06FEvidenceAndG12ClosureTest {
         assertTrue(finalHandover.contains("PENDING_USER_SUBMISSION"))
         assertTrue(finalHandover.contains("PENDING_USER_CI_ARTIFACT"))
         assertTrue(finalHandover.contains("ROUND06_F_LOCAL_CODE_READY_FOR_USER_SUBMISSION"))
+        assertTrue(finalHandover.contains("ROUND06_F_FINAL_CORRECTION_LOCAL_READY_FOR_USER_SUBMISSION"))
 
-        assertEquals("ROUND06_F_LOCAL_CODE_READY_FOR_USER_SUBMISSION", finalGatesJson.getString("state"))
+        assertEquals("ROUND06_F_FINAL_CORRECTION_LOCAL_READY_FOR_USER_SUBMISSION", finalGatesJson.getString("state"))
+        val histF = finalGatesJson.getJSONObject("historical_round06_f_baseline")
+        assertEquals("ROUND06_F_LOCAL_CODE_READY_FOR_USER_SUBMISSION", histF.getString("state"))
+        assertEquals(184, histF.getInt("unit_tests"))
+
         val fIdentity = finalGatesJson.getJSONObject("round06_f_current_status")
         assertEquals("PENDING_USER_SUBMISSION", fIdentity.getString("ci_status"))
         assertEquals("PENDING_USER_CI_ARTIFACT", fIdentity.getString("apk_status"))
-        assertEquals(184, finalGatesJson.getJSONObject("software_test_totals").getInt("unit_tests"))
+        assertEquals(216, finalGatesJson.getJSONObject("software_test_totals").getInt("unit_tests"))
 
+        assertTrue(r06fHandover.contains("ROUND06_F_FINAL_CORRECTION_LOCAL_READY_FOR_USER_SUBMISSION"))
         assertTrue(r06fHandover.contains("ROUND06_F_LOCAL_CODE_READY_FOR_USER_SUBMISSION"))
         assertTrue(r06fHandover.contains("PENDING_USER_SUBMISSION"))
         assertTrue(r06fHandover.contains("PENDING_USER_CI_ARTIFACT"))
-        assertTrue(r06fHandover.contains("184"))
+        assertTrue(r06fHandover.contains("216"))
     }
 }

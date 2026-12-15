@@ -17,6 +17,7 @@ import com.yujian.ai.backgrounddemo.model.WaterTabId
 import com.yujian.ai.backgrounddemo.scene3d.WaterScene3D
 import com.yujian.ai.backgrounddemo.scene3d.gl.ShotCaptureOutcome
 import com.yujian.ai.backgrounddemo.scene3d.gl.SurfaceOutputImageValidator
+import com.yujian.ai.backgrounddemo.scene3d.gl.V2FirstFrameState
 import com.yujian.ai.backgrounddemo.scene3d.gl.WaterGLSurfaceView
 import com.yujian.ai.backgrounddemo.scene3d.gl.WaterScene3DRenderer
 import com.yujian.ai.backgrounddemo.ui.WaterLabUiState
@@ -58,21 +59,33 @@ object V2EvidenceExportCoordinator {
 
     suspend fun awaitLiveGlHost(hostProvider: () -> WaterGLSurfaceView?): WaterGLSurfaceView? {
         val current = hostProvider()
-        if (current != null && current.hasLiveGlSurface()) return current
+        if (current != null && (current.hasLiveGlSurface() || current.firstFrameState == V2FirstFrameState.FAILED)) {
+            return current
+        }
         val deadline = System.currentTimeMillis() + GL_READY_WAIT_TIMEOUT_MS
+        var nullFrames = 0
         while (System.currentTimeMillis() < deadline) {
             val h = hostProvider()
-            if (h != null && h.hasLiveGlSurface()) return h
-            if (h != null && !h.isAttachedToWindow) return h
+            if (h != null && (h.hasLiveGlSurface() || h.firstFrameState == V2FirstFrameState.FAILED)) {
+                return h
+            }
             val latch = CompletableDeferred<Unit>()
             withContext(Dispatchers.Main) {
                 withFrameNanos { latch.complete(Unit) }
             }
             latch.await()
             val after = hostProvider()
-            if (after != null && after.hasLiveGlSurface()) return after
-            // No GL surface exists in headless/Robolectric test harnesses after a UI frame.
-            if (after == null || after.width <= 0 || after.height <= 0) return after
+            if (after != null && (after.hasLiveGlSurface() || after.firstFrameState == V2FirstFrameState.FAILED)) {
+                return after
+            }
+            if (after == null) {
+                nullFrames++
+                if (nullFrames >= 3) return null
+            } else {
+                nullFrames = 0
+                // Headless/Robolectric test harnesses without a window never attach a surface.
+                if (!after.isAttachedToWindow && after.width <= 0 && after.height <= 0) return after
+            }
         }
         return hostProvider()
     }
@@ -154,9 +167,14 @@ object V2EvidenceExportCoordinator {
                 return EvidenceCaptureController.CapturedFrame(
                     png = null,
                     metadata = EvidenceCaptureController.ShotCaptureMetadata(
+                        hostInstanceId = -1L,
+                        contextGeneration = 0,
+                        surfaceGeneration = 0,
+                        frameId = 0L,
                         width = vr.width,
                         height = vr.height,
                         failureReason = vr.reason,
+                        captureSource = "WINDOW_PIXELCOPY",
                     ),
                 )
             }
@@ -165,9 +183,14 @@ object V2EvidenceExportCoordinator {
             return EvidenceCaptureController.CapturedFrame(
                 png = baos.toByteArray(),
                 metadata = EvidenceCaptureController.ShotCaptureMetadata(
+                    hostInstanceId = -1L,
+                    contextGeneration = 0,
+                    surfaceGeneration = 0,
+                    frameId = 0L,
                     width = vr.width,
                     height = vr.height,
                     executedPasses = listOf(spec.debugMode),
+                    captureSource = "WINDOW_PIXELCOPY",
                 ),
             )
         } finally {
@@ -221,6 +244,11 @@ object V2EvidenceExportCoordinator {
                 height = out.height,
                 failureReason = out.reason,
                 executedPasses = out.executedPasses,
+                independentLayerReport = out.independentLayerReport,
+                textureSourceReport = out.textureSourceReport,
+                diagnostic = out.diagnostic,
+                captureSource = out.captureSource,
+                frozenRuntimeSnapshot = out.frozenRuntimeSnapshot,
             ),
         )
     }
@@ -229,7 +257,25 @@ object V2EvidenceExportCoordinator {
         if (host == null) return
         val done = CompletableDeferred<Unit>()
         host.endCaptureSessionAndRestore { done.complete(Unit) }
-        withTimeoutOrNull(1500L) { done.await() }
+        withTimeoutOrNull(1800L) { done.await() }
+    }
+
+    /**
+     * R06-F P0-02: Freeze an immutable core snapshot immediately when 05_TAB03_V2_DEFAULT finishes
+     * (never later from Shot 15 or post-restore). Later, merge ONLY the 15-shot bytes and manifest
+     * onto that frozen snapshot while preserving Shot 05's exact runtime/layer/audit identity.
+     */
+    fun finalizeFrozenShot05Snapshot(
+        frozenShot05: EvidenceRuntimeSnapshot?,
+        fallbackSnapshot: EvidenceRuntimeSnapshot,
+        capturedPngs: Map<String, ByteArray>,
+        captureManifest: Map<String, Any>,
+    ): EvidenceRuntimeSnapshot {
+        val base = frozenShot05 ?: fallbackSnapshot
+        return base.copy(
+            capturedPngs = capturedPngs.mapValues { it.value.copyOf() },
+            captureManifest = captureManifest.toMap(),
+        )
     }
 
     suspend fun captureRuntimeSnapshot(
@@ -237,47 +283,79 @@ object V2EvidenceExportCoordinator {
         uiState: WaterLabUiState,
         capturedPngs: Map<String, ByteArray>,
         captureManifest: Map<String, Any>,
+        pure3dShotResult: EvidenceCaptureController.ShotResult? = null,
     ): EvidenceRuntimeSnapshot {
+        // P0-02: If Shot 05 already captured an immutable GL-thread runtime snapshot, reuse it
+        // verbatim and merge only the 15-shot PNGs & manifest.
+        pure3dShotResult?.frozenRuntimeSnapshot?.let { frozen ->
+            return finalizeFrozenShot05Snapshot(frozen, frozen, capturedPngs, captureManifest)
+        }
         if (host != null) {
             val done = CompletableDeferred<EvidenceRuntimeSnapshot>()
             host.captureEvidenceAsync(capturedPngs, captureManifest) { snap ->
                 done.complete(snap)
             }
             val asyncSnap = withTimeoutOrNull(1500L) { done.await() }
-            if (asyncSnap != null) return asyncSnap
+            if (asyncSnap != null) {
+                val pureLayers = pure3dShotResult?.independentLayerReport?.takeIf { it.isNotEmpty() }
+                val asyncLayersIncomplete = (asyncSnap.independentLayerReport["SURFACE_GEOMETRY"] != true) &&
+                    (pure3dShotResult?.status == "CAPTURED")
+                return if (asyncLayersIncomplete && pureLayers != null) {
+                    asyncSnap.copy(
+                        independentLayerReport = pureLayers,
+                        textureSourceReport = pure3dShotResult.textureSourceReport.ifEmpty { asyncSnap.textureSourceReport },
+                    )
+                } else {
+                    asyncSnap
+                }
+            }
         }
+        val lastDiag = pure3dShotResult?.diagnostic ?: uiState.v2LastDiagnostic
+        val initFail = uiState.v2InitFailure ?: lastDiag?.initFailure
         val fallbackRenderer = WaterScene3DRenderer(WaterScene3D())
+        val effectiveDiag = lastDiag ?: fallbackRenderer.diagnosticSnapshot().copy(
+            generation = uiState.v2ContextGeneration.coerceAtLeast(0),
+            surfaceOutputGeneration = uiState.v2SurfaceGeneration,
+            readyStage = uiState.v2FirstFrameState.name,
+            initFailure = initFail,
+            optimizedOutUniforms = initFail?.optimizedOutUniforms ?: emptyList(),
+        )
         return EvidenceRuntimeSnapshot(
-            contextGeneration = uiState.v2ContextGeneration.coerceAtLeast(0),
-            surfaceGeneration = 0,
-            frameId = 0L,
+            contextGeneration = (lastDiag?.generation ?: uiState.v2ContextGeneration).coerceAtLeast(0),
+            surfaceGeneration = pure3dShotResult?.surfaceGeneration ?: uiState.v2SurfaceGeneration,
+            frameId = pure3dShotResult?.frameId ?: 0L,
             timestampNanos = System.nanoTime(),
             actualRenderer = when {
+                pure3dShotResult?.diagnostic != null -> pure3dShotResult.diagnostic.actualRendererPath
                 uiState.activeTab != WaterTabId.TAB03 -> uiState.actualRenderer.code
                 uiState.actualRenderer == EffectiveRenderer.TAB03_V2_ACTIVE -> "TAB03_V2_GLES3"
                 else -> uiState.actualRenderer.code
             },
-            readyStage = uiState.v2FirstFrameState.name,
-            outputEvidenceLevel = if (uiState.v2OutputVerified) "SURFACE_OUTPUT_VERIFIED" else "NONE",
+            readyStage = pure3dShotResult?.diagnostic?.readyStage ?: uiState.v2FirstFrameState.name,
+            outputEvidenceLevel = pure3dShotResult?.diagnostic?.outputEvidenceLevel
+                ?: if (uiState.v2OutputVerified) "SURFACE_OUTPUT_VERIFIED" else "NONE",
             effectiveParameters = emptyMap(),
             seed = 0L,
             waveSeedPhase = 0f,
             sceneConfig = emptyMap(),
             opticalConfig = emptyMap(),
             cameraMatrices = emptyMap(),
-            diagnostic = fallbackRenderer.diagnosticSnapshot(),
+            diagnostic = effectiveDiag,
             profilerSnapshot = emptyMap(),
             qualityLabel = uiState.actualQualityLevel,
             qualityTransitions = emptyList(),
-            gpuCapabilities = mapOf("status" to "NOT_CAPTURED", "reason" to "NO_LIVE_V2_HOST"),
+            gpuCapabilities = lastDiag?.gpuCapabilities ?: mapOf("status" to "NOT_CAPTURED", "reason" to "NO_LIVE_V2_HOST"),
             capturedPngs = capturedPngs.mapValues { it.value.copyOf() },
             captureManifest = captureManifest.toMap(),
             staticBackgroundMode = uiState.staticBackgroundMode.code,
             staticBackgroundParticipation = uiState.staticBackgroundParticipation.code,
             v1HostMounted = uiState.v1HostAllowed,
-            independentLayerReport = fallbackRenderer.independentLayerReport(),
-            textureSourceReport = fallbackRenderer.textureSourceReport(),
-            hostInstanceId = uiState.v2HostInstanceId,
+            independentLayerReport = pure3dShotResult?.independentLayerReport?.ifEmpty { fallbackRenderer.independentLayerReport() }
+                ?: fallbackRenderer.independentLayerReport(),
+            textureSourceReport = pure3dShotResult?.textureSourceReport?.ifEmpty { fallbackRenderer.textureSourceReport() }
+                ?: fallbackRenderer.textureSourceReport(),
+            hostInstanceId = pure3dShotResult?.hostInstanceId?.takeIf { it > 0L } ?: uiState.v2HostInstanceId,
+            initFailure = initFail,
         )
     }
 }

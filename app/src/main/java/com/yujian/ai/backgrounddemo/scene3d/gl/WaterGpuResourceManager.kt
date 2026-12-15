@@ -53,41 +53,118 @@ class WaterGpuResourceManager {
     var lastError: String = ""
         private set
 
-    fun compileProgram(vertexSrc: String, fragmentSrc: String): Int {
-        val vs = compileShader(GLES30.GL_VERTEX_SHADER, vertexSrc)
-        val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fragmentSrc)
-        if (vs == 0 || fs == 0) return 0
+    fun compileProgram(vertexSrc: String, fragmentSrc: String): Int =
+        compileProgramDetailed(ShaderUniformContract.ShaderProgramId.NEUTRAL, vertexSrc, fragmentSrc).programHandle
+
+    fun compileProgramDetailed(
+        programId: ShaderUniformContract.ShaderProgramId,
+        vertexSrc: String,
+        fragmentSrc: String,
+    ): ShaderUniformContract.ProgramCompileStatus {
+        val (vs, vsLog) = compileShaderWithLog(GLES30.GL_VERTEX_SHADER, vertexSrc)
+        if (vs == 0) {
+            val err = GLES30.glGetError()
+            lastGlError = err
+            shaderCompileLog = "${programId.programName}/VERTEX: $vsLog"
+            lastError = shaderCompileLog
+            return ShaderUniformContract.ProgramCompileStatus(
+                programId = programId,
+                programHandle = 0,
+                failedStage = "VERTEX",
+                vertexCompileStatus = false,
+                vertexCompileLog = vsLog,
+                fragmentCompileStatus = false,
+                fragmentCompileLog = "",
+                programLinkStatus = false,
+                programLinkLog = "",
+                glError = err,
+            )
+        }
+        val (fs, fsLog) = compileShaderWithLog(GLES30.GL_FRAGMENT_SHADER, fragmentSrc)
+        if (fs == 0) {
+            val err = GLES30.glGetError()
+            lastGlError = err
+            GLES30.glDeleteShader(vs)
+            shaderCompileLog = "${programId.programName}/FRAGMENT: $fsLog"
+            lastError = shaderCompileLog
+            return ShaderUniformContract.ProgramCompileStatus(
+                programId = programId,
+                programHandle = 0,
+                failedStage = "FRAGMENT",
+                vertexCompileStatus = true,
+                vertexCompileLog = vsLog,
+                fragmentCompileStatus = false,
+                fragmentCompileLog = fsLog,
+                programLinkStatus = false,
+                programLinkLog = "",
+                glError = err,
+            )
+        }
         val program = GLES30.glCreateProgram()
         GLES30.glAttachShader(program, vs)
         GLES30.glAttachShader(program, fs)
         GLES30.glLinkProgram(program)
         val linked = IntArray(1)
         GLES30.glGetProgramiv(program, GLES30.GL_LINK_STATUS, linked, 0)
-        if (linked[0] == 0) {
-            shaderCompileLog = "LINK FAILED: ${GLES30.glGetProgramInfoLog(program)}"
+        val linkLog = GLES30.glGetProgramInfoLog(program) ?: ""
+        if (linked[0] == 0 || program == 0) {
+            val err = GLES30.glGetError()
+            lastGlError = err
+            shaderCompileLog = "${programId.programName}/LINK: $linkLog"
             lastError = shaderCompileLog
-            GLES30.glDeleteProgram(program)
-            GLES30.glDeleteShader(vs); GLES30.glDeleteShader(fs)
-            return 0
+            if (program != 0) GLES30.glDeleteProgram(program)
+            GLES30.glDeleteShader(vs)
+            GLES30.glDeleteShader(fs)
+            return ShaderUniformContract.ProgramCompileStatus(
+                programId = programId,
+                programHandle = 0,
+                failedStage = "LINK",
+                vertexCompileStatus = true,
+                vertexCompileLog = vsLog,
+                fragmentCompileStatus = true,
+                fragmentCompileLog = fsLog,
+                programLinkStatus = false,
+                programLinkLog = linkLog,
+                glError = err,
+            )
         }
-        GLES30.glDeleteShader(vs); GLES30.glDeleteShader(fs)
+        GLES30.glDeleteShader(vs)
+        GLES30.glDeleteShader(fs)
         programs.add(program)
-        return program
+        return ShaderUniformContract.ProgramCompileStatus(
+            programId = programId,
+            programHandle = program,
+            failedStage = "NONE",
+            vertexCompileStatus = true,
+            vertexCompileLog = vsLog,
+            fragmentCompileStatus = true,
+            fragmentCompileLog = fsLog,
+            programLinkStatus = true,
+            programLinkLog = linkLog,
+            glError = GLES30.glGetError(),
+        )
     }
 
-    private fun compileShader(type: Int, src: String): Int {
+    private fun compileShaderWithLog(type: Int, src: String): Pair<Int, String> {
         val shader = GLES30.glCreateShader(type)
+        if (shader == 0) {
+            val err = GLES30.glGetError()
+            return 0 to "glCreateShader failed gl=0x${Integer.toHexString(err)}"
+        }
         GLES30.glShaderSource(shader, src)
         GLES30.glCompileShader(shader)
         val compiled = IntArray(1)
         GLES30.glGetShaderiv(shader, GLES30.GL_COMPILE_STATUS, compiled, 0)
+        val log = GLES30.glGetShaderInfoLog(shader) ?: ""
         if (compiled[0] == 0) {
-            shaderCompileLog = "${if (type == GLES30.GL_VERTEX_SHADER) "VERTEX" else "FRAGMENT"}: ${GLES30.glGetShaderInfoLog(shader)}"
+            val stage = if (type == GLES30.GL_VERTEX_SHADER) "VERTEX" else "FRAGMENT"
+            val detail = log.ifBlank { "compile status=0" }
+            shaderCompileLog = "$stage: $detail"
             lastError = shaderCompileLog
             GLES30.glDeleteShader(shader)
-            return 0
+            return 0 to detail
         }
-        return shader
+        return shader to log
     }
 
     /** Upload a MeshData into VAO/VBO/IBO + a separate wireframe edge index buffer. */

@@ -76,6 +76,8 @@ data class V2ReadyEvent(
     val timestampNanos: Long,
     val reason: String,
     val firstFrameState: V2FirstFrameState = event.defaultFirstFrameState(),
+    val initFailure: ShaderUniformContract.InitFailureRecord? = null,
+    val diagnostic: WaterScene3DRenderer.DiagnosticSnapshot? = null,
 )
 
 data class ShotCaptureOutcome(
@@ -89,6 +91,11 @@ data class ShotCaptureOutcome(
     val frameId: Long,
     val executedPasses: List<String>,
     val hostInstanceId: Long = -1L,
+    val independentLayerReport: Map<String, Any> = emptyMap(),
+    val textureSourceReport: Map<String, Any> = emptyMap(),
+    val diagnostic: WaterScene3DRenderer.DiagnosticSnapshot? = null,
+    val captureSource: String = "NONE",
+    val frozenRuntimeSnapshot: com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot? = null,
 )
 
 class WaterGLSurfaceView @JvmOverloads constructor(
@@ -153,9 +160,10 @@ class WaterGLSurfaceView @JvmOverloads constructor(
         captureManifest: Map<String, Any> = emptyMap(),
     ): com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot {
         val diag = renderer3d.diagnosticSnapshot()
+        val effectiveSurfGen = renderer3d.surfaceOutputGeneration.takeIf { it > 0 } ?: surfaceGeneration
         return com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot(
             contextGeneration = renderer3d.contextGeneration,
-            surfaceGeneration = surfaceGeneration,
+            surfaceGeneration = effectiveSurfGen,
             frameId = frameCount,
             timestampNanos = System.nanoTime(),
             actualRenderer = diag.actualRendererPath,
@@ -246,7 +254,11 @@ class WaterGLSurfaceView @JvmOverloads constructor(
             renderer3d.checkStartupWatchdog(WATCHDOG_TIMEOUT_MS)
             val stall = renderer3d.startupStall
             if (stall != null) {
-                failLifecycle(stall.reason)
+                failLifecycle(
+                    reason = renderer3d.frozenInitFailure?.failureReason ?: stall.reason,
+                    initFailure = renderer3d.frozenInitFailure,
+                    diagnostic = renderer3d.diagnosticSnapshot(),
+                )
             } else {
                 watchdogHandler.postDelayed(this, WATCHDOG_POLL_MS)
             }
@@ -285,6 +297,8 @@ class WaterGLSurfaceView @JvmOverloads constructor(
         reason: String,
         stateOverride: V2FirstFrameState = event.defaultFirstFrameState(),
         allowWhenDestroyed: Boolean = false,
+        initFailure: ShaderUniformContract.InitFailureRecord? = null,
+        diagnostic: WaterScene3DRenderer.DiagnosticSnapshot? = null,
     ) {
         if (destroyed && !allowWhenDestroyed) return
         firstFrameState = stateOverride
@@ -297,17 +311,30 @@ class WaterGLSurfaceView @JvmOverloads constructor(
             timestampNanos = System.nanoTime(),
             reason = reason,
             firstFrameState = stateOverride,
+            initFailure = initFailure,
+            diagnostic = diagnostic,
         )
         onReadyEvent?.invoke(e)
     }
 
-    private fun failLifecycle(reason: String) {
+    private fun failLifecycle(
+        reason: String,
+        initFailure: ShaderUniformContract.InitFailureRecord? = renderer3d.frozenInitFailure,
+        diagnostic: WaterScene3DRenderer.DiagnosticSnapshot? = renderer3d.diagnosticSnapshot(),
+    ) {
         if (destroyed) return
         if (firstFrameState == V2FirstFrameState.FAILED || firstFrameState == V2FirstFrameState.RELEASED) return
         watchdogHandler.removeCallbacks(watchdogRunnable)
         firstFrameState = V2FirstFrameState.FAILED
-        emitEvent(V2LifecycleEvent.FAILED, reason, V2FirstFrameState.FAILED)
-        onReady?.invoke(false, reason)
+        val effectiveReason = initFailure?.failureReason?.takeIf { it.isNotBlank() } ?: reason
+        emitEvent(
+            event = V2LifecycleEvent.FAILED,
+            reason = effectiveReason,
+            stateOverride = V2FirstFrameState.FAILED,
+            initFailure = initFailure,
+            diagnostic = diagnostic,
+        )
+        onReady?.invoke(false, effectiveReason)
     }
 
     // ---- F04 Mode Capture state (GL thread driven, no fixed sleep) ----
@@ -320,6 +347,8 @@ class WaterGLSurfaceView @JvmOverloads constructor(
     )
 
     @Volatile private var pendingShotCapture: PendingShotCapture? = null
+    @Volatile private var pendingRestoreMinFrame: Long = 0L
+    @Volatile private var pendingRestoreCallback: (() -> Unit)? = null
     @Volatile private var inCaptureSession: Boolean = false
 
     fun beginCaptureSession() {
@@ -329,6 +358,7 @@ class WaterGLSurfaceView @JvmOverloads constructor(
     fun endCaptureSessionAndRestore(onDone: () -> Unit) {
         if (destroyed) {
             inCaptureSession = false
+            pendingRestoreCallback = null
             Handler(Looper.getMainLooper()).post(onDone)
             return
         }
@@ -345,8 +375,14 @@ class WaterGLSurfaceView @JvmOverloads constructor(
             if (frozen == null) scene3d.clock.unfreeze() else scene3d.clock.freezeAt(frozen)
             if (pausedRequested) scene3d.clock.pause(System.nanoTime())
             else scene3d.clock.resume(System.nanoTime())
-            requestRender()
-            Handler(Looper.getMainLooper()).post(onDone)
+            if (renderer3d.canRender && glRenderer.sizeW > 1 && glRenderer.sizeH > 1) {
+                pendingRestoreMinFrame = frameCount + 1L
+                pendingRestoreCallback = onDone
+                requestRender()
+            } else {
+                pendingRestoreCallback = null
+                Handler(Looper.getMainLooper()).post(onDone)
+            }
         }
     }
 
@@ -434,7 +470,7 @@ class WaterGLSurfaceView @JvmOverloads constructor(
             if (destroyed) return
             // R06-A §04.3: context + size-INDEPENDENT init only; NO 1x1 FBO here.
             params.applyTo(scene3d)
-            surfaceGeneration++
+            surfaceGeneration = 0
             renderer3d.init()
             renderer3d.armWatchdog()
             lastSeedEpoch = -1
@@ -447,7 +483,12 @@ class WaterGLSurfaceView @JvmOverloads constructor(
             watchdogHandler.postDelayed(watchdogRunnable, WATCHDOG_TIMEOUT_MS)
             val e = GLES30.glGetError()
             if (renderer3d.readyStage == WaterScene3DRenderer.ReadyStage.FAILED) {
-                failLifecycle("init failed at ${renderer3d.readyStage.name} gl=0x${Integer.toHexString(e)}")
+                val initFail = renderer3d.frozenInitFailure
+                val diagSnap = renderer3d.diagnosticSnapshot()
+                val realReason = initFail?.failureReason?.takeIf { it.isNotBlank() }
+                    ?: renderer3d.startupStall?.reason?.takeIf { it.isNotBlank() }
+                    ?: "INIT_FAILED at ${initFail?.lastSuccessfulStage ?: "UNKNOWN"} gl=0x${Integer.toHexString(e)}"
+                failLifecycle(realReason, initFail, diagSnap)
             } else {
                 emitEvent(
                     V2LifecycleEvent.INITIALIZING,
@@ -459,17 +500,56 @@ class WaterGLSurfaceView @JvmOverloads constructor(
 
         override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
             if (destroyed) return
-            sizeW = width.coerceAtLeast(0)
-            sizeH = height.coerceAtLeast(0)
+            val prevW = sizeW
+            val prevH = sizeH
+            val prevSurfGen = surfaceGeneration
+            val newW = width.coerceAtLeast(0)
+            val newH = height.coerceAtLeast(0)
+            val sizeChanged = prevW != newW || prevH != newH
+            sizeW = newW
+            sizeH = newH
             renderer3d.resize(sizeW, sizeH)
+            val rendererSurfGen = renderer3d.surfaceOutputGeneration
+            if (sizeChanged && prevW > 1 && prevH > 1 && newW > 1 && newH > 1 &&
+                rendererSurfGen == prevSurfGen && renderer3d.canRender
+            ) {
+                renderer3d.invalidateSurfaceOutputVerification(prevSurfGen + 1)
+            }
+            surfaceGeneration = renderer3d.surfaceOutputGeneration.takeIf { it > 0 } ?: prevSurfGen
+            val surfGenAdvanced = surfaceGeneration != prevSurfGen
             if (renderer3d.canRender) {
+                if (surfGenAdvanced ||
+                    firstFrameState.ordinal < V2FirstFrameState.RESOURCES_READY.ordinal ||
+                    firstFrameState == V2FirstFrameState.FAILED
+                ) {
+                    lastSubmittedCtxGen = -1
+                    lastSubmittedSurfGen = -1
+                    verifyingInFlight = false
+                    verifyAttempts = 0
+                    verifyStartedMs = 0L
+                    renderer3d.armWatchdog()
+                    watchdogHandler.removeCallbacks(watchdogRunnable)
+                    watchdogHandler.postDelayed(watchdogRunnable, WATCHDOG_TIMEOUT_MS)
+                    emitEvent(
+                        V2LifecycleEvent.RESOURCES_READY,
+                        "surface=${sizeW}x${sizeH} gen=${renderer3d.contextGeneration} sgen=$surfaceGeneration",
+                        V2FirstFrameState.RESOURCES_READY,
+                    )
+                }
+            } else if (renderer3d.readyStage == WaterScene3DRenderer.ReadyStage.WAITING_SURFACE_SIZE) {
                 emitEvent(
-                    V2LifecycleEvent.RESOURCES_READY,
-                    "surface=${sizeW}x${sizeH} gen=${renderer3d.contextGeneration}",
-                    V2FirstFrameState.RESOURCES_READY,
+                    V2LifecycleEvent.INITIALIZING,
+                    "waiting surface size (${sizeW}x${sizeH}) gen=${renderer3d.contextGeneration}",
+                    V2FirstFrameState.RESOURCES_INITIALIZING,
                 )
-            } else if (renderer3d.startupStall != null) {
-                failLifecycle(renderer3d.startupStall?.reason ?: "surface FBO incomplete")
+            } else if (renderer3d.readyStage == WaterScene3DRenderer.ReadyStage.FAILED || renderer3d.startupStall != null) {
+                val initFail = renderer3d.frozenInitFailure
+                val diagSnap = renderer3d.diagnosticSnapshot()
+                failLifecycle(
+                    reason = initFail?.failureReason ?: renderer3d.startupStall?.reason ?: "surface FBO incomplete",
+                    initFailure = initFail,
+                    diagnostic = diagSnap,
+                )
             }
         }
 
@@ -502,11 +582,20 @@ class WaterGLSurfaceView @JvmOverloads constructor(
 
             // C06 Q7: real quality tier requested safety degradation to V1.
             if (renderer3d.consumeV1FallbackRequest()) {
+                renderer3d.degradeToFailed("QUALITY_TIER_Q7_SAFETY_FALLBACK_TO_V1")
                 failLifecycle("QUALITY_TIER_Q7_SAFETY_FALLBACK_TO_V1")
                 return
             }
 
-            // F04 pending shot capture: after new mode frame is rendered, run real PixelCopy/readback
+            // P0-02: notify post-capture restore only after at least one restored NEUTRAL frame draws.
+            val restoreCb = pendingRestoreCallback
+            if (restoreCb != null && !inCaptureSession && frameCount >= pendingRestoreMinFrame) {
+                pendingRestoreCallback = null
+                Handler(Looper.getMainLooper()).post(restoreCb)
+            }
+
+            // F04 + P0-02 pending shot capture: freeze Shot 05 GL snapshot at exact capture frame,
+            // then run Surface PixelCopy (preferred) or glReadPixels backup.
             val shotReq = pendingShotCapture
             if (shotReq != null &&
                 frameCount >= shotReq.minFrameCount &&
@@ -515,14 +604,34 @@ class WaterGLSurfaceView @JvmOverloads constructor(
             ) {
                 pendingShotCapture = null
                 val diagSnap = renderer3d.diagnosticSnapshot()
+                val layerReport = renderer3d.independentLayerReport()
+                val texReport = renderer3d.textureSourceReport()
+                val frozenSnap = if (shotReq.spec.name == "05_TAB03_V2_DEFAULT") {
+                    captureEvidenceSnapshot()
+                } else null
                 val meta = SurfaceOutputImageValidator.RenderMetadata(
                     hostInstanceId = hostInstanceId,
                     contextGeneration = renderer3d.contextGeneration,
                     surfaceGeneration = surfaceGeneration,
                     frameId = frameCount,
                     executedPasses = diagSnap.passOrder,
+                    expectedHostInstanceId = hostInstanceId,
+                    expectedContextGeneration = renderer3d.contextGeneration,
+                    expectedSurfaceGeneration = surfaceGeneration,
+                    glError = diagSnap.glError,
+                    readyStage = diagSnap.readyStage,
                 )
-                captureCurrentFrameFromSurfaceOrGl(shotReq.spec, meta, sizeW, sizeH, shotReq.callback)
+                captureCurrentFrameFromSurfaceOrGl(
+                    spec = shotReq.spec,
+                    meta = meta,
+                    w = sizeW,
+                    h = sizeH,
+                    layerReport = layerReport,
+                    textureReport = texReport,
+                    diagnostic = diagSnap,
+                    frozenSnapshot = frozenSnap,
+                    callback = shotReq.callback,
+                )
             }
 
             // F01 + F02: strict first-frame state machine. NEVER invoke onReady(true) at FIRST_FRAME_SUBMITTED!
@@ -576,12 +685,21 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                 surfaceGeneration = surfGen,
                 frameId = frameCount,
                 executedPasses = diagSnap.passOrder,
+                expectedHostInstanceId = hostInstanceId,
+                expectedContextGeneration = ctxGen,
+                expectedSurfaceGeneration = surfGen,
+                glError = diagSnap.glError,
+                readyStage = diagSnap.readyStage,
             )
             verifier(meta) { level, reason ->
                 if (destroyed) return@verifier
                 queueEvent {
                     verifyingInFlight = false
-                    if (destroyed || ctxGen != renderer3d.contextGeneration || surfGen != surfaceGeneration) {
+                    if (destroyed ||
+                        ctxGen != renderer3d.contextGeneration ||
+                        surfGen != surfaceGeneration ||
+                        surfGen != renderer3d.surfaceOutputGeneration
+                    ) {
                         return@queueEvent
                     }
                     if (level.ordinal >= WaterScene3DRenderer.OutputEvidenceLevel.SURFACE_OUTPUT_VERIFIED.ordinal) {
@@ -618,6 +736,10 @@ class WaterGLSurfaceView @JvmOverloads constructor(
         meta: SurfaceOutputImageValidator.RenderMetadata,
         w: Int,
         h: Int,
+        layerReport: Map<String, Any>,
+        textureReport: Map<String, Any>,
+        diagnostic: WaterScene3DRenderer.DiagnosticSnapshot?,
+        frozenSnapshot: com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot? = null,
         callback: (ShotCaptureOutcome) -> Unit,
     ) {
         if (w <= 1 || h <= 1 || destroyed) {
@@ -626,12 +748,14 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                     null, 0, 0, "NOT_CAPTURED", "INVALID_SURFACE_SIZE_${w}x${h}",
                     meta.contextGeneration, meta.surfaceGeneration, meta.frameId, meta.executedPasses,
                     hostInstanceId = meta.hostInstanceId,
+                    captureSource = "NONE",
+                    frozenRuntimeSnapshot = frozenSnapshot,
                 ),
             )
             return
         }
         // Always capture a backup glReadPixels buffer cleanly on the GL thread in case PixelCopy
-        // fails or API < 26, or prefer PixelCopy on API 26+ when SurfaceView is attached & visible.
+        // fails or API < 26, but explicitly distinguish PIXELCOPY_SURFACE vs GL_READBACK_BACKUP.
         val readbackBmp = readGlFramebufferBitmap(w, h)
         val hnd = getOrCreateVerifyHandler()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isAttachedToWindow && hnd != null && width > 1 && height > 1) {
@@ -643,17 +767,42 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                     { result ->
                         if (result == PixelCopy.SUCCESS) {
                             readbackBmp?.recycle()
-                            validateAndEncodeCaptureBitmap(surfaceBmp, spec, meta, callback)
+                            validateAndEncodeCaptureBitmap(
+                                bmp = surfaceBmp,
+                                spec = spec,
+                                meta = meta,
+                                captureSource = CAPTURE_SOURCE_PIXELCOPY_SURFACE,
+                                layerReport = layerReport,
+                                textureReport = textureReport,
+                                diagnostic = diagnostic,
+                                frozenSnapshot = frozenSnapshot,
+                                callback = callback,
+                            )
                         } else {
                             surfaceBmp.recycle()
                             if (readbackBmp != null) {
-                                validateAndEncodeCaptureBitmap(readbackBmp, spec, meta, callback)
+                                validateAndEncodeCaptureBitmap(
+                                    bmp = readbackBmp,
+                                    spec = spec,
+                                    meta = meta,
+                                    captureSource = CAPTURE_SOURCE_GL_READBACK_BACKUP,
+                                    layerReport = layerReport,
+                                    textureReport = textureReport,
+                                    diagnostic = diagnostic,
+                                    frozenSnapshot = frozenSnapshot,
+                                    callback = callback,
+                                )
                             } else {
                                 callback(
                                     ShotCaptureOutcome(
                                         null, w, h, "NOT_CAPTURED", "PIXELCOPY_ERROR_$result",
                                         meta.contextGeneration, meta.surfaceGeneration, meta.frameId, meta.executedPasses,
                                         hostInstanceId = meta.hostInstanceId,
+                                        independentLayerReport = layerReport,
+                                        textureSourceReport = textureReport,
+                                        diagnostic = diagnostic,
+                                        captureSource = "NONE",
+                                        frozenRuntimeSnapshot = frozenSnapshot,
                                     ),
                                 )
                             }
@@ -664,20 +813,49 @@ class WaterGLSurfaceView @JvmOverloads constructor(
             } catch (t: Throwable) {
                 surfaceBmp.recycle()
                 if (readbackBmp != null) {
-                    hnd.post { validateAndEncodeCaptureBitmap(readbackBmp, spec, meta, callback) }
+                    hnd.post {
+                        validateAndEncodeCaptureBitmap(
+                            bmp = readbackBmp,
+                            spec = spec,
+                            meta = meta,
+                            captureSource = CAPTURE_SOURCE_GL_READBACK_BACKUP,
+                            layerReport = layerReport,
+                            textureReport = textureReport,
+                            diagnostic = diagnostic,
+                            frozenSnapshot = frozenSnapshot,
+                            callback = callback,
+                        )
+                    }
                 } else {
                     callback(
                         ShotCaptureOutcome(
                             null, w, h, "NOT_CAPTURED", "PIXELCOPY_EXCEPTION_${t.message}",
                             meta.contextGeneration, meta.surfaceGeneration, meta.frameId, meta.executedPasses,
                             hostInstanceId = meta.hostInstanceId,
+                            independentLayerReport = layerReport,
+                            textureSourceReport = textureReport,
+                            diagnostic = diagnostic,
+                            captureSource = "NONE",
+                            frozenRuntimeSnapshot = frozenSnapshot,
                         ),
                     )
                 }
             }
         } else if (readbackBmp != null) {
             if (hnd != null) {
-                hnd.post { validateAndEncodeCaptureBitmap(readbackBmp, spec, meta, callback) }
+                hnd.post {
+                    validateAndEncodeCaptureBitmap(
+                        bmp = readbackBmp,
+                        spec = spec,
+                        meta = meta,
+                        captureSource = CAPTURE_SOURCE_GL_READBACK_BACKUP,
+                        layerReport = layerReport,
+                        textureReport = textureReport,
+                        diagnostic = diagnostic,
+                        frozenSnapshot = frozenSnapshot,
+                        callback = callback,
+                    )
+                }
             } else {
                 readbackBmp.recycle()
                 callback(
@@ -685,6 +863,11 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                         null, w, h, "NOT_CAPTURED", "VERIFY_WORKER_UNAVAILABLE",
                         meta.contextGeneration, meta.surfaceGeneration, meta.frameId, meta.executedPasses,
                         hostInstanceId = meta.hostInstanceId,
+                        independentLayerReport = layerReport,
+                        textureSourceReport = textureReport,
+                        diagnostic = diagnostic,
+                        captureSource = "NONE",
+                        frozenRuntimeSnapshot = frozenSnapshot,
                     ),
                 )
             }
@@ -694,6 +877,11 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                     null, w, h, "NOT_CAPTURED", "GPU_READBACK_UNAVAILABLE",
                     meta.contextGeneration, meta.surfaceGeneration, meta.frameId, meta.executedPasses,
                     hostInstanceId = meta.hostInstanceId,
+                    independentLayerReport = layerReport,
+                    textureSourceReport = textureReport,
+                    diagnostic = diagnostic,
+                    captureSource = "NONE",
+                    frozenRuntimeSnapshot = frozenSnapshot,
                 ),
             )
         }
@@ -739,6 +927,8 @@ class WaterGLSurfaceView @JvmOverloads constructor(
         const val VERIFY_RETRY_DELAY_MS = 90L
         const val VERIFY_TIMEOUT_MS = 1800L
         const val CAPTURE_FROZEN_TIME_SEC = 1.25f
+        const val CAPTURE_SOURCE_PIXELCOPY_SURFACE = "PIXELCOPY_SURFACE"
+        const val CAPTURE_SOURCE_GL_READBACK_BACKUP = "GL_READBACK_BACKUP"
         private val hostIdGen = AtomicLong(1)
         private fun nextHostId(): Long = hostIdGen.getAndIncrement()
 
@@ -747,11 +937,21 @@ class WaterGLSurfaceView @JvmOverloads constructor(
             bmp: Bitmap,
             spec: EvidenceCaptureController.ShotSpec,
             meta: SurfaceOutputImageValidator.RenderMetadata,
+            captureSource: String,
+            layerReport: Map<String, Any>,
+            textureReport: Map<String, Any>,
+            diagnostic: WaterScene3DRenderer.DiagnosticSnapshot?,
+            frozenSnapshot: com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot?,
             callback: (ShotCaptureOutcome) -> Unit,
         ) {
             try {
                 val profile = SurfaceOutputImageValidator.profileForShot(spec.name)
-                val vr = SurfaceOutputImageValidator.validateBitmap(bmp, meta, profile)
+                val vr = SurfaceOutputImageValidator.validateBitmap(
+                    bitmap = bmp,
+                    metadata = meta.copy(captureSource = captureSource),
+                    profile = profile,
+                    requireLiveMetadata = true,
+                )
                 if (!vr.valid) {
                     callback(
                         ShotCaptureOutcome(
@@ -759,6 +959,11 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                             reason = vr.reason, contextGeneration = meta.contextGeneration,
                             surfaceGeneration = meta.surfaceGeneration, frameId = meta.frameId,
                             executedPasses = meta.executedPasses, hostInstanceId = meta.hostInstanceId,
+                            independentLayerReport = layerReport,
+                            textureSourceReport = textureReport,
+                            diagnostic = diagnostic,
+                            captureSource = captureSource,
+                            frozenRuntimeSnapshot = frozenSnapshot,
                         ),
                     )
                     return
@@ -772,6 +977,11 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                         reason = vr.reason, contextGeneration = meta.contextGeneration,
                         surfaceGeneration = meta.surfaceGeneration, frameId = meta.frameId,
                         executedPasses = meta.executedPasses, hostInstanceId = meta.hostInstanceId,
+                        independentLayerReport = layerReport,
+                        textureSourceReport = textureReport,
+                        diagnostic = diagnostic,
+                        captureSource = captureSource,
+                        frozenRuntimeSnapshot = frozenSnapshot,
                     ),
                 )
             } finally {
@@ -841,7 +1051,12 @@ class WaterGLSurfaceView @JvmOverloads constructor(
                                             "PIXELCOPY_RESULT_$result",
                                         )
                                     } else {
-                                        val vr = SurfaceOutputImageValidator.validateBitmap(bmp, metadata)
+                                        val vr = SurfaceOutputImageValidator.validateBitmap(
+                                            bitmap = bmp,
+                                            metadata = metadata,
+                                            profile = SurfaceOutputImageValidator.ValidationProfile.FULL_SCENE,
+                                            requireLiveMetadata = true,
+                                        )
                                         if (vr.valid) {
                                             callback(
                                                 WaterScene3DRenderer.OutputEvidenceLevel.SURFACE_OUTPUT_VERIFIED,

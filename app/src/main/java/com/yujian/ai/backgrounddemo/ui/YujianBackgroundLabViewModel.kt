@@ -11,9 +11,11 @@ import com.yujian.ai.backgrounddemo.model.Water3DDebugMode
 import com.yujian.ai.backgrounddemo.model.WaterRenderParameters
 import com.yujian.ai.backgrounddemo.model.WaterTabId
 import com.yujian.ai.backgrounddemo.scene3d.WaterSceneParams
+import com.yujian.ai.backgrounddemo.scene3d.gl.ShaderUniformContract
 import com.yujian.ai.backgrounddemo.scene3d.gl.V2FirstFrameState
 import com.yujian.ai.backgrounddemo.scene3d.gl.V2LifecycleEvent
 import com.yujian.ai.backgrounddemo.scene3d.gl.V2ReadyEvent
+import com.yujian.ai.backgrounddemo.scene3d.gl.WaterScene3DRenderer
 import com.yujian.ai.backgrounddemo.telemetry.EvidenceExportResult
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -67,12 +69,15 @@ data class WaterLabUiState(
     /** R06-A/F: last accepted lifecycle event identity (rejects stale/destroyed host callbacks). */
     val v2HostInstanceId: Long = -1L,
     val v2ContextGeneration: Int = -1,
+    val v2SurfaceGeneration: Int = 0,
     val v2LifecycleStage: String = "NONE",
     val v2FirstFrameState: V2FirstFrameState = V2FirstFrameState.NONE,
     val retiredV2HostIds: Set<Long> = emptySet(),
     val v2SurfaceWidth: Int = 0,
     val v2SurfaceHeight: Int = 0,
     val v2StallReason: String? = null,
+    val v2InitFailure: ShaderUniformContract.InitFailureRecord? = null,
+    val v2LastDiagnostic: WaterScene3DRenderer.DiagnosticSnapshot? = null,
     /** R06-A/F: true ONLY after a real PixelCopy surface-output verification succeeds. */
     val v2OutputVerified: Boolean = false,
     val v2RetryToken: Int = 0,
@@ -129,6 +134,7 @@ class YujianBackgroundLabViewModel : ViewModel() {
             retiredV2HostIds = nextRetired,
             v2HostInstanceId = -1L,
             v2ContextGeneration = -1,
+            v2SurfaceGeneration = 0,
             v2Ready = false,
             v2OutputVerified = false,
             v2FirstFrameDrawn = false,
@@ -155,6 +161,8 @@ class YujianBackgroundLabViewModel : ViewModel() {
                 actualRenderer = if (selected == EffectiveRenderer.TAB03_V2_INITIALIZING)
                     EffectiveRenderer.TAB03_V2_INITIALIZING else selected,
                 fallbackReason = if (state.activeTab != tab) null else cleared.fallbackReason,
+                v2InitFailure = if (state.activeTab != tab) null else cleared.v2InitFailure,
+                v2LastDiagnostic = if (state.activeTab != tab) null else cleared.v2LastDiagnostic,
             )
         }
     }
@@ -199,10 +207,13 @@ class YujianBackgroundLabViewModel : ViewModel() {
                 v2OutputVerified = false,
                 v2FirstFrameDrawn = false,
                 v2StallReason = null,
+                v2InitFailure = null,
+                v2LastDiagnostic = null,
                 v2LifecycleStage = "NONE",
                 v2FirstFrameState = V2FirstFrameState.NONE,
                 v2HostInstanceId = -1L,
                 v2ContextGeneration = -1,
+                v2SurfaceGeneration = 0,
                 actualQualityLevel = "Q0",
                 selectedRenderer = selected,
                 actualRenderer = selected,
@@ -445,28 +456,45 @@ class YujianBackgroundLabViewModel : ViewModel() {
             if (state.v2HostInstanceId == event.hostInstanceId &&
                 state.v2ContextGeneration > event.contextGeneration
             ) {
-                return@update state // stale generation — ignore
+                return@update state // stale EGL context generation — ignore
             }
+            if (state.v2HostInstanceId == event.hostInstanceId &&
+                state.v2ContextGeneration == event.contextGeneration &&
+                event.surfaceGeneration < state.v2SurfaceGeneration &&
+                event.event != V2LifecycleEvent.RELEASED
+            ) {
+                return@update state // stale surface output generation (e.g. old PixelCopy after resize) — ignore
+            }
+            val inV2ExclusivePath = state.activeTab == WaterTabId.TAB03 &&
+                state.tab03Version == Tab03Version.V2 &&
+                !state.compareOriginalMaster
             when (event.event) {
                 V2LifecycleEvent.INITIALIZING -> state.copy(
                     v2HostInstanceId = event.hostInstanceId,
                     v2ContextGeneration = event.contextGeneration,
+                    v2SurfaceGeneration = event.surfaceGeneration,
                     v2LifecycleStage = event.firstFrameState.name,
                     v2FirstFrameState = V2FirstFrameState.RESOURCES_INITIALIZING,
                     v2OutputVerified = false,
                     v2Ready = false,
+                    v2FirstFrameDrawn = false,
                     v2StallReason = null,
-                    actualRenderer = if (state.activeTab == WaterTabId.TAB03 && state.tab03Version == Tab03Version.V2 && !state.compareOriginalMaster)
-                        EffectiveRenderer.TAB03_V2_INITIALIZING else state.actualRenderer,
+                    v2InitFailure = null,
+                    v2LastDiagnostic = null,
+                    actualRenderer = if (inV2ExclusivePath) EffectiveRenderer.TAB03_V2_INITIALIZING else state.actualRenderer,
                 )
                 V2LifecycleEvent.RESOURCES_READY -> state.copy(
                     v2HostInstanceId = event.hostInstanceId,
                     v2ContextGeneration = event.contextGeneration,
+                    v2SurfaceGeneration = event.surfaceGeneration,
                     v2LifecycleStage = event.firstFrameState.name,
                     v2FirstFrameState = V2FirstFrameState.RESOURCES_READY,
                     v2OutputVerified = false,
                     v2Ready = false,
+                    v2FirstFrameDrawn = false,
                     v2StallReason = null,
+                    v2InitFailure = null,
+                    actualRenderer = if (inV2ExclusivePath) EffectiveRenderer.TAB03_V2_INITIALIZING else state.actualRenderer,
                 )
                 V2LifecycleEvent.FIRST_FRAME_SUBMITTED -> {
                     val stageState = if (event.firstFrameState == V2FirstFrameState.SURFACE_OUTPUT_VERIFYING) {
@@ -477,51 +505,68 @@ class YujianBackgroundLabViewModel : ViewModel() {
                     state.copy(
                         v2HostInstanceId = event.hostInstanceId,
                         v2ContextGeneration = event.contextGeneration,
+                        v2SurfaceGeneration = maxOf(state.v2SurfaceGeneration, event.surfaceGeneration),
                         v2LifecycleStage = stageState.name,
                         v2FirstFrameState = stageState,
                         v2FirstFrameDrawn = true,
                         // CRITICAL (F01): submit/verifying NEVER promotes V2 or unmounts V1.
                         v2OutputVerified = false,
                         v2Ready = false,
-                        actualRenderer = if (state.activeTab == WaterTabId.TAB03 && state.tab03Version == Tab03Version.V2 && !state.compareOriginalMaster)
-                            EffectiveRenderer.TAB03_V2_INITIALIZING else state.actualRenderer,
+                        actualRenderer = if (inV2ExclusivePath) EffectiveRenderer.TAB03_V2_INITIALIZING else state.actualRenderer,
                     )
                 }
                 V2LifecycleEvent.OUTPUT_VERIFIED -> state.copy(
                     v2HostInstanceId = event.hostInstanceId,
                     v2ContextGeneration = event.contextGeneration,
+                    v2SurfaceGeneration = maxOf(state.v2SurfaceGeneration, event.surfaceGeneration),
                     v2LifecycleStage = V2FirstFrameState.SURFACE_OUTPUT_VERIFIED.name,
                     v2FirstFrameState = V2FirstFrameState.SURFACE_OUTPUT_VERIFIED,
                     v2Ready = true,
                     v2OutputVerified = true,
                     v2StallReason = null,
+                    v2InitFailure = null,
+                    v2LastDiagnostic = event.diagnostic ?: state.v2LastDiagnostic,
                     actualRenderer = EffectiveRenderer.TAB03_V2_ACTIVE,
                     fallbackReason = null,
                 )
-                V2LifecycleEvent.FAILED -> state.copy(
-                    v2HostInstanceId = event.hostInstanceId,
-                    v2ContextGeneration = event.contextGeneration,
-                    v2LifecycleStage = V2FirstFrameState.FAILED.name,
-                    v2FirstFrameState = V2FirstFrameState.FAILED,
-                    v2Ready = false,
-                    v2OutputVerified = false,
-                    actualRenderer = if (state.selectedRenderer == EffectiveRenderer.TAB03_V2_INITIALIZING ||
-                        state.actualRenderer == EffectiveRenderer.TAB03_V2_ACTIVE
-                    ) EffectiveRenderer.TAB03_V2_FALLBACK else state.actualRenderer,
-                    fallbackReason = event.reason.ifEmpty { "V2 初始化失败，已回退到兼容背景" },
-                    v2StallReason = event.reason,
-                )
-                V2LifecycleEvent.RELEASED -> state.copy(
-                    retiredV2HostIds = if (event.hostInstanceId > 0L)
-                        state.retiredV2HostIds + event.hostInstanceId else state.retiredV2HostIds,
-                    v2HostInstanceId = -1L,
-                    v2ContextGeneration = -1,
-                    v2LifecycleStage = V2FirstFrameState.RELEASED.name,
-                    v2FirstFrameState = V2FirstFrameState.RELEASED,
-                    v2Ready = false,
-                    v2OutputVerified = false,
-                    v2FirstFrameDrawn = false,
-                )
+                V2LifecycleEvent.FAILED -> {
+                    val frozen = event.initFailure ?: state.v2InitFailure
+                    val fullReason = event.reason.ifEmpty {
+                        frozen?.failureReason ?: "V2 初始化失败，已回退到兼容背景"
+                    }
+                    state.copy(
+                        v2HostInstanceId = event.hostInstanceId,
+                        v2ContextGeneration = event.contextGeneration,
+                        v2SurfaceGeneration = maxOf(state.v2SurfaceGeneration, event.surfaceGeneration),
+                        v2LifecycleStage = V2FirstFrameState.FAILED.name,
+                        v2FirstFrameState = V2FirstFrameState.FAILED,
+                        v2Ready = false,
+                        v2OutputVerified = false,
+                        actualRenderer = if (state.selectedRenderer == EffectiveRenderer.TAB03_V2_INITIALIZING ||
+                            state.actualRenderer == EffectiveRenderer.TAB03_V2_ACTIVE
+                        ) EffectiveRenderer.TAB03_V2_FALLBACK else state.actualRenderer,
+                        fallbackReason = fullReason,
+                        v2StallReason = fullReason,
+                        v2InitFailure = frozen,
+                        v2LastDiagnostic = event.diagnostic ?: state.v2LastDiagnostic,
+                    )
+                }
+                V2LifecycleEvent.RELEASED -> {
+                    // Preserve failure diagnostics when failed host unmounts and releases GPU resources.
+                    val wasFailed = state.v2FirstFrameState == V2FirstFrameState.FAILED
+                    state.copy(
+                        retiredV2HostIds = if (event.hostInstanceId > 0L)
+                            state.retiredV2HostIds + event.hostInstanceId else state.retiredV2HostIds,
+                        v2HostInstanceId = -1L,
+                        v2ContextGeneration = -1,
+                        v2SurfaceGeneration = 0,
+                        v2LifecycleStage = if (wasFailed) V2FirstFrameState.FAILED.name else V2FirstFrameState.RELEASED.name,
+                        v2FirstFrameState = if (wasFailed) V2FirstFrameState.FAILED else V2FirstFrameState.RELEASED,
+                        v2Ready = false,
+                        v2OutputVerified = false,
+                        v2FirstFrameDrawn = false,
+                    )
+                }
             }
         }
     }
@@ -541,8 +586,8 @@ class YujianBackgroundLabViewModel : ViewModel() {
                 v2FirstFrameState = if (ready) V2FirstFrameState.SURFACE_OUTPUT_VERIFIED else V2FirstFrameState.FAILED,
                 v2LifecycleStage = if (ready) V2FirstFrameState.SURFACE_OUTPUT_VERIFIED.name else V2FirstFrameState.FAILED.name,
                 actualRenderer = actual,
-                fallbackReason = if (ready) null else detail.ifEmpty { "V2 init failed; compatible fallback" },
-                v2StallReason = if (ready) null else detail,
+                fallbackReason = if (ready) null else detail.ifEmpty { state.v2InitFailure?.failureReason ?: "V2 init failed; compatible fallback" },
+                v2StallReason = if (ready) null else detail.ifEmpty { state.v2StallReason },
             )
         }
     }
@@ -555,6 +600,8 @@ class YujianBackgroundLabViewModel : ViewModel() {
                 selectedRenderer = EffectiveRenderer.TAB03_V2_INITIALIZING,
                 actualRenderer = EffectiveRenderer.TAB03_V2_INITIALIZING,
                 fallbackReason = null,
+                v2InitFailure = null,
+                v2LastDiagnostic = null,
             )
         }
     }

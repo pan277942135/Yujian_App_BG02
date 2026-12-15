@@ -1,5 +1,6 @@
 package com.yujian.ai.backgrounddemo.telemetry
 
+import com.yujian.ai.backgrounddemo.scene3d.gl.ShaderUniformContract
 import com.yujian.ai.backgrounddemo.scene3d.gl.WaterScene3DRenderer
 
 /**
@@ -39,6 +40,7 @@ data class EvidenceRuntimeSnapshot(
     val textureSourceReport: Map<String, Any> = emptyMap(),
     val independentCaptureShot: String = "05_TAB03_V2_DEFAULT",
     val hostInstanceId: Long = -1L,
+    val initFailure: ShaderUniformContract.InitFailureRecord? = diagnostic.initFailure,
 ) {
     /** Validate all captured PNGs are real PNG bytes (magic). Never trust extension alone. */
     fun validatePngs(): Map<String, Boolean> = capturedPngs.mapValues { (_, bytes) ->

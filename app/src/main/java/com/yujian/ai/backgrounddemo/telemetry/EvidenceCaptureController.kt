@@ -1,6 +1,7 @@
 package com.yujian.ai.backgrounddemo.telemetry
 
 import com.yujian.ai.backgrounddemo.scene3d.gl.SurfaceOutputImageValidator
+import com.yujian.ai.backgrounddemo.scene3d.gl.WaterScene3DRenderer
 
 /**
  * R06-D (C11) & R06-F (F04): the 15-shot standard capture state machine. One user click drives
@@ -36,6 +37,11 @@ class EvidenceCaptureController(
         val height: Int = 0,
         val failureReason: String? = null,
         val executedPasses: List<String> = emptyList(),
+        val independentLayerReport: Map<String, Any> = emptyMap(),
+        val textureSourceReport: Map<String, Any> = emptyMap(),
+        val diagnostic: WaterScene3DRenderer.DiagnosticSnapshot? = null,
+        val captureSource: String = "NONE",
+        val frozenRuntimeSnapshot: EvidenceRuntimeSnapshot? = null,
     )
 
     data class CapturedFrame(
@@ -70,6 +76,11 @@ class EvidenceCaptureController(
         val surfaceGeneration: Int = 0,
         val frameId: Long = 0L,
         val executedPasses: List<String> = emptyList(),
+        val independentLayerReport: Map<String, Any> = emptyMap(),
+        val textureSourceReport: Map<String, Any> = emptyMap(),
+        val diagnostic: WaterScene3DRenderer.DiagnosticSnapshot? = null,
+        val captureSource: String = "NONE",
+        val frozenRuntimeSnapshot: EvidenceRuntimeSnapshot? = null,
     )
 
     @Volatile var state: State = State.IDLE
@@ -83,12 +94,15 @@ class EvidenceCaptureController(
     }
 
     /**
-     * Run the full capture chain. [onProgress] is called per shot. User state is ALWAYS restored
-     * in a finally block, even when aborted or when an exception occurs.
+     * Run the full capture chain. [onProgress] and [onShotCaptured] are called per shot inside
+     * the capture loop BEFORE subsequent shots and BEFORE [onBeforeRestore] / `finally { restoreUserState }`.
+     * User state is ALWAYS restored in finally even when aborted or when a callback/capturer throws.
      */
     fun runAll(
         onValidFrameWait: (ShotSpec, (Boolean) -> Unit) -> Unit,
         onProgress: (State, ShotResult?) -> Unit,
+        onShotCaptured: ((ShotResult, List<ShotResult>) -> Unit)? = null,
+        onBeforeRestore: ((List<ShotResult>) -> Unit)? = null,
     ): List<ShotResult> {
         aborted = false
         val results = mutableListOf<ShotResult>()
@@ -109,9 +123,11 @@ class EvidenceCaptureController(
                         spec = spec, png = null, status = "NOT_CAPTURED",
                         sha256 = null, width = 0, height = 0,
                         reason = "FRAME_WAIT_UNAVAILABLE_OR_NO_GPU_SURFACE",
+                        captureSource = "NONE",
                     )
                     results.add(failResult)
                     onProgress(State.VALIDATE_IMAGE, failResult)
+                    onShotCaptured?.invoke(failResult, results.toList())
                     continue
                 }
                 state = State.CAPTURE_OUTPUT; onProgress(state, null)
@@ -151,11 +167,18 @@ class EvidenceCaptureController(
                     surfaceGeneration = meta.surfaceGeneration,
                     frameId = meta.frameId,
                     executedPasses = meta.executedPasses,
+                    independentLayerReport = meta.independentLayerReport,
+                    textureSourceReport = meta.textureSourceReport,
+                    diagnostic = meta.diagnostic,
+                    captureSource = meta.captureSource,
+                    frozenRuntimeSnapshot = meta.frozenRuntimeSnapshot,
                 )
                 results.add(result)
                 onProgress(state, result)
+                onShotCaptured?.invoke(result, results.toList())
                 state = State.NEXT_CAPTURE; onProgress(state, null)
             }
+            onBeforeRestore?.invoke(results.toList())
         } finally {
             state = State.RESTORE_USER_STATE; onProgress(state, null)
             capturer.restoreUserState()
@@ -169,8 +192,16 @@ class EvidenceCaptureController(
     fun toManifest(results: List<ShotResult>): Map<String, Any> {
         val activeHostId = results.firstOrNull { it.hostInstanceId > 0L }?.hostInstanceId ?: -1L
         val activeGen = results.firstOrNull { it.contextGeneration > 0 }?.contextGeneration ?: 0
+        val v2Sources = results.filter { it.hostInstanceId > 0L && it.status == "CAPTURED" }
+            .map { it.captureSource }.distinct()
+        val resolvedMethod = when {
+            v2Sources == listOf("PIXELCOPY_SURFACE") -> "PIXELCOPY_SURFACE"
+            "GL_READBACK_BACKUP" in v2Sources -> "GL_READBACK_BACKUP"
+            v2Sources.isNotEmpty() -> v2Sources.joinToString(",")
+            else -> "PIXELCOPY_SURFACE_OR_NONE"
+        }
         return mapOf(
-            "method" to "PIXELCOPY_OR_GPU_READBACK",
+            "method" to resolvedMethod,
             "expected" to STANDARD_SHOTS.size,
             "captured" to results.count { it.status == "CAPTURED" },
             "invalid" to results.count { it.status == "INVALID_IMAGE" },
@@ -185,6 +216,7 @@ class EvidenceCaptureController(
                     "width" to r.width,
                     "height" to r.height,
                     "reason" to (r.reason ?: "UNKNOWN"),
+                    "capture_source" to r.captureSource,
                     "host_instance_id" to r.hostInstanceId,
                     "context_generation" to r.contextGeneration,
                     "surface_generation" to r.surfaceGeneration,

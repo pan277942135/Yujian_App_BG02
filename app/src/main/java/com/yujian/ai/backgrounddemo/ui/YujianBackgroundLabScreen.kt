@@ -196,13 +196,23 @@ fun YujianBackgroundLabScreen(
                         style = MaterialTheme.typography.bodyMedium,
                     )
                     Spacer(Modifier.height(8.dp))
-                    state.v2StallReason?.let { reason ->
+                    val displayReason = state.v2InitFailure?.failureReason?.takeIf { it.isNotBlank() }
+                        ?: state.v2StallReason
+                    displayReason?.let { reason ->
                         Text(
                             text = reason,
                             color = Color(0xFFFFCDD2),
                             style = MaterialTheme.typography.labelSmall,
-                            maxLines = 3,
+                            maxLines = 4,
                         )
+                        state.v2InitFailure?.let { f ->
+                            Text(
+                                text = "lastStage=${f.lastSuccessfulStage} prog=${f.failedProgram}/${f.shaderStage} gl=0x${Integer.toHexString(f.glError)}",
+                                color = Color(0xFFFFE0E0),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 2,
+                            )
+                        }
                         Spacer(Modifier.height(8.dp))
                     }
                     Text(
@@ -430,22 +440,30 @@ fun YujianBackgroundLabScreen(
                                     val controller = EvidenceCaptureController(
                                         capturer = capturer,
                                         imageValidator = { spec, png, meta ->
-                                            val renderMeta = meta?.takeIf { it.hostInstanceId > 0L }?.let {
+                                            val isV2Shot = !V2EvidenceExportCoordinator.isV1OrMasterShot(spec.name)
+                                            val renderMeta = meta?.let {
                                                 SurfaceOutputImageValidator.RenderMetadata(
                                                     hostInstanceId = it.hostInstanceId,
                                                     contextGeneration = it.contextGeneration,
                                                     surfaceGeneration = it.surfaceGeneration,
                                                     frameId = it.frameId,
                                                     executedPasses = it.executedPasses,
+                                                    expectedHostInstanceId = it.hostInstanceId.takeIf { id -> id > 0L },
+                                                    expectedContextGeneration = it.contextGeneration.takeIf { g -> g > 0 },
+                                                    expectedSurfaceGeneration = it.surfaceGeneration.takeIf { s -> s > 0 },
+                                                    glError = it.diagnostic?.glError ?: 0,
+                                                    readyStage = it.diagnostic?.readyStage,
                                                 )
                                             }
                                             SurfaceOutputImageValidator.validatePngBytes(
                                                 pngBytes = png,
                                                 metadata = renderMeta,
                                                 profile = SurfaceOutputImageValidator.profileForShot(spec.name),
+                                                requireLiveMetadata = isV2Shot,
                                             )
                                         },
                                     )
+                                    var frozenShot05Snapshot: com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot? = null
                                     val shotResults = controller.runAll(
                                         onValidFrameWait = { spec, cb ->
                                             var ready = false
@@ -459,15 +477,40 @@ fun YujianBackgroundLabScreen(
                                             cb(ready)
                                         },
                                         onProgress = { _, _ -> },
+                                        onShotCaptured = { result, _ ->
+                                            if (result.spec.name == "05_TAB03_V2_DEFAULT" && frozenShot05Snapshot == null) {
+                                                frozenShot05Snapshot = result.frozenRuntimeSnapshot ?: runBlocking {
+                                                    V2EvidenceExportCoordinator.captureRuntimeSnapshot(
+                                                        host = v2Host,
+                                                        uiState = viewModel.uiState.value,
+                                                        capturedPngs = emptyMap(),
+                                                        captureManifest = emptyMap(),
+                                                        pure3dShotResult = result,
+                                                    )
+                                                }
+                                            }
+                                        },
                                     )
                                     val manifest = controller.toManifest(shotResults)
                                     val capturedPngs = controller.capturedBytes(shotResults)
-                                    val snap = V2EvidenceExportCoordinator.captureRuntimeSnapshot(
-                                        host = v2Host,
-                                        uiState = viewModel.uiState.value,
-                                        capturedPngs = capturedPngs,
-                                        captureManifest = manifest,
-                                    )
+                                    val pure3dShotResult = shotResults.firstOrNull { it.spec.name == "05_TAB03_V2_DEFAULT" }
+                                    val frozenOrCaptured = frozenShot05Snapshot
+                                    val snap = if (frozenOrCaptured != null) {
+                                        V2EvidenceExportCoordinator.finalizeFrozenShot05Snapshot(
+                                            frozenShot05 = frozenOrCaptured,
+                                            fallbackSnapshot = frozenOrCaptured,
+                                            capturedPngs = capturedPngs,
+                                            captureManifest = manifest,
+                                        )
+                                    } else {
+                                        V2EvidenceExportCoordinator.captureRuntimeSnapshot(
+                                            host = v2Host,
+                                            uiState = viewModel.uiState.value,
+                                            capturedPngs = capturedPngs,
+                                            captureManifest = manifest,
+                                            pure3dShotResult = pure3dShotResult,
+                                        )
+                                    }
                                     val result = withContext(Dispatchers.IO) {
                                         EvidenceZipExporterV2.exportImmutable(
                                             context = context,

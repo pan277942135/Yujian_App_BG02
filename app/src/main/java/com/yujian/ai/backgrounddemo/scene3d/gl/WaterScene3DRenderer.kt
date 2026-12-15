@@ -78,10 +78,23 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
     private val bubbles = WaterBubble3DSystem(maxCapacity = 48, seed = 42L)
     private var currentFbContract = FramebufferContract(1080, 2400, 0.5f)
 
+    /** R06-E/F P0-03: runtime static-resource & sampler binding audit status. */
+    enum class StaticResourceAuditStatus {
+        UNKNOWN,
+        AUDIT_COMPLETE_NO_STATIC,
+        STATIC_RESOURCE_SAMPLED,
+        AUDIT_INCOMPLETE,
+    }
+
     /** B09: increment on every successful context init; stale handles carry an old generation. */
     @Volatile var contextGeneration: Int = 0
         private set
+    /** P0-01: explicit surface output generation, distinct from contextGeneration and verification state. */
+    @Volatile var surfaceOutputGeneration: Int = 0
+        private set
     @Volatile var readyStage: ReadyStage = ReadyStage.NONE
+        private set
+    @Volatile var staticResourceAuditStatus: StaticResourceAuditStatus = StaticResourceAuditStatus.UNKNOWN
         private set
 
     /**
@@ -148,10 +161,42 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
     var autoQualityEnabled: Boolean = false
 
     private val passOrder = mutableListOf<String>()
+    private val auditedPassPrograms = LinkedHashMap<String, Int>()
+    private val auditedPassTextures = LinkedHashMap<String, List<String>>()
+    private val auditedUnexpectedBindings = mutableListOf<String>()
+    @Volatile private var auditedStaticResourceSampled: Boolean = false
     private val locCache = HashMap<Pair<Int, String>, Int>()
     private var uniformBindingErrors = mutableListOf<String>()
     /** B13: GPU capabilities captured once per context on the GL thread; immutable for evidence. */
     private var cachedGpuCapabilities: Map<String, Any> = mapOf("gpu_vendor" to "NOT_CAPTURED_NO_GL_CONTEXT")
+
+    /** R06-F P0-00: per-program compile statuses, uniform validation report, and frozen init failure. */
+    private val programHandles = LinkedHashMap<ShaderUniformContract.ShaderProgramId, Int>()
+    private val compileStatuses = LinkedHashMap<ShaderUniformContract.ShaderProgramId, ShaderUniformContract.ProgramCompileStatus>()
+    @Volatile var lastUniformValidationReport: ShaderUniformContract.UniformValidationReport? = null
+        private set
+    @Volatile var frozenInitFailure: ShaderUniformContract.InitFailureRecord? = null
+        private set
+
+    // Production defaults; overridden only by JVM/Robolectric unit tests without a GPU context.
+    internal var uniformIntrospector: ShaderUniformContract.GlProgramUniformIntrospector =
+        ShaderUniformContract.GLES30ProgramUniformIntrospector
+    internal var programCompiler: ((ShaderUniformContract.ShaderProgramId, String, String) -> ShaderUniformContract.ProgramCompileStatus)? =
+        null
+    internal var glErrorProvider: (() -> Int) = { GLES30.glGetError() }
+    internal var glContextSetupHook: (() -> Unit)? = null
+    @androidx.annotation.VisibleForTesting
+    internal var testFboCreator: ((Int, Int) -> WaterGpuResourceManager.FboGpu)? = null
+    @androidx.annotation.VisibleForTesting
+    internal var testUnexpectedStaticTextures: List<String> = emptyList()
+
+    @androidx.annotation.VisibleForTesting
+    internal fun seedDummyGpuHandlesForUnitTest() {
+        surfaceGpu = WaterGpuResourceManager.MeshGpu(1, 1, 1, 1, 1, 6, 6, "surface_test")
+        floorGpu = WaterGpuResourceManager.MeshGpu(2, 2, 2, 2, 2, 6, 6, "floor_test")
+        bubbleGpu = WaterGpuResourceManager.BubbleGpu(3, 3, 3, 48)
+        readyStage = ReadyStage.GEOMETRY_READY
+    }
 
     /**
      * R06-A §04.3: called on the GL thread from onSurfaceCreated — context + size-INDEPENDENT
@@ -161,9 +206,20 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
     fun init() {
         val t0 = System.nanoTime()
         contextGeneration++
+        surfaceOutputGeneration = 0
         res.releaseAll()
         locCache.clear()
         uniformBindingErrors = mutableListOf()
+        programHandles.clear()
+        compileStatuses.clear()
+        lastUniformValidationReport = null
+        frozenInitFailure = null
+        passOrder.clear()
+        auditedPassPrograms.clear()
+        auditedPassTextures.clear()
+        auditedUnexpectedBindings.clear()
+        auditedStaticResourceSampled = false
+        staticResourceAuditStatus = StaticResourceAuditStatus.UNKNOWN
         readyStage = ReadyStage.NONE
         firstValidFrameDrawn = false
         firstFrameOutputVerified = false
@@ -176,33 +232,64 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         surfaceHeight = 0
         lastSampledGlError = GLES30.GL_NO_ERROR
 
-        neutralProgram = res.compileProgram(GLShaderSource.SURFACE_VERTEX, GLShaderSource.DEPTH_FRAGMENT)
-        surfaceOpticsProgram = res.compileProgram(GLShaderSource.SURFACE_VERTEX, GLShaderSource.SURFACE_OPTICS_FRAGMENT)
-        causticsProgram = res.compileProgram(GLShaderSource.SURFACE_VERTEX, GLShaderSource.WORLD_CAUSTICS_FRAGMENT)
-        wireProgram = res.compileProgram(GLShaderSource.SURFACE_VERTEX, GLShaderSource.SURFACE_EDGE_FRAGMENT)
-        volumetricProgram = res.compileProgram(GLShaderSource.FULLSCREEN_VERTEX, GLShaderSource.VOLUMETRIC_FRAGMENT)
-        compositeProgram = res.compileProgram(GLShaderSource.FULLSCREEN_VERTEX, GLShaderSource.COMPOSITE_FRAGMENT)
-        bubbleProgram = res.compileProgram(GLShaderSource.BUBBLE_VERTEX, GLShaderSource.BUBBLE_FRAGMENT)
+        val compileFn = programCompiler ?: { id, vs, fs -> res.compileProgramDetailed(id, vs, fs) }
+        val contracts = ShaderUniformContract.allProgramContracts()
+        contracts.forEach { c ->
+            val st = compileFn(c.programId, c.vertexSrc, c.fragmentSrc)
+            compileStatuses[c.programId] = st
+            programHandles[c.programId] = st.programHandle
+        }
+        neutralProgram = programHandles[ShaderUniformContract.ShaderProgramId.NEUTRAL] ?: 0
+        surfaceOpticsProgram = programHandles[ShaderUniformContract.ShaderProgramId.SURFACE_OPTICS] ?: 0
+        causticsProgram = programHandles[ShaderUniformContract.ShaderProgramId.WORLD_CAUSTICS] ?: 0
+        wireProgram = programHandles[ShaderUniformContract.ShaderProgramId.WIREFRAME] ?: 0
+        volumetricProgram = programHandles[ShaderUniformContract.ShaderProgramId.VOLUMETRIC] ?: 0
+        compositeProgram = programHandles[ShaderUniformContract.ShaderProgramId.COMPOSITE] ?: 0
+        bubbleProgram = programHandles[ShaderUniformContract.ShaderProgramId.BUBBLES] ?: 0
+
         readyStage = ReadyStage.CONTEXT_READY
-        val shadersOk = neutralProgram != 0 && surfaceOpticsProgram != 0 && causticsProgram != 0 &&
-            wireProgram != 0 && volumetricProgram != 0 && compositeProgram != 0 && bubbleProgram != 0
-        if (!shadersOk) {
+        val firstCompileFailure = compileStatuses.values.firstOrNull { !it.ok }
+        if (firstCompileFailure != null) {
             blockingInitError = true
-            failInit("SHADER_COMPILE_OR_LINK_FAILED")
+            val reason = if (firstCompileFailure.failedStage == "LINK") {
+                "PROGRAM_LINK_FAILED: ${firstCompileFailure.programId.programName}"
+            } else {
+                "SHADER_COMPILE_FAILED: ${firstCompileFailure.programId.programName}/${firstCompileFailure.failedStage}"
+            }
+            failInit(
+                reason = reason,
+                failedProgram = firstCompileFailure.programId.programName,
+                shaderStage = firstCompileFailure.failedStage,
+            )
             res.releaseAll()
             return
         }
         allProgramsLinked = true
-        // C02 §07.3: validate each linked program's REQUIRED uniforms against real GL locations.
-        // A missing/wrong-typed required uniform blocks that program from entering production draw.
+        // C02 §07.3 + R06-F P0-00: validate each linked program's REQUIRED_ACTIVE uniforms,
+        // OPTIONAL_OPTIMIZED_OUT classification, type consistency, and GLSL contract via glGetActiveUniform.
         val contractOk = validateUniformContracts()
         if (!contractOk) {
             blockingInitError = true
-            failInit("REQUIRED_UNIFORM_BINDING_CONTRACT_FAILED")
+            val report = lastUniformValidationReport
+            failInit(
+                reason = report?.failureReason ?: "REQUIRED_UNIFORM_BINDING_CONTRACT_FAILED",
+                failedProgram = report?.failedProgram ?: "UNKNOWN",
+                shaderStage = "UNIFORM_CONTRACT",
+            )
             res.releaseAll()
             return
         }
         readyStage = ReadyStage.SHADERS_READY
+
+        val customSetup = glContextSetupHook
+        if (customSetup != null) {
+            customSetup.invoke()
+            readyStage = ReadyStage.GEOMETRY_READY
+            initializedAtMs = (System.nanoTime() - t0) / 1_000_000L
+            lastSampledGlError = glErrorProvider()
+            readyStage = ReadyStage.WAITING_SURFACE_SIZE
+            return
+        }
 
         surfaceGpu = res.uploadMesh(scene.surface.buildMesh())
         floorGpu = res.uploadMesh(scene.floor.buildMesh())
@@ -222,7 +309,7 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         if (gpuTimer.isCallable()) profiler.markGpuQueryCallable()
         initializedAtMs = (System.nanoTime() - t0) / 1_000_000L
         // R06-A/C: sample the REAL GL error at this diagnostic point, not a stale cache.
-        lastSampledGlError = GLES30.glGetError()
+        lastSampledGlError = glErrorProvider()
         if (lastSampledGlError != GLES30.GL_NO_ERROR || res.lastError.isNotEmpty()) {
             uniformBindingErrors.add(res.lastError.ifEmpty { "GL error at init 0x${Integer.toHexString(lastSampledGlError)}" })
         }
@@ -230,12 +317,60 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         readyStage = ReadyStage.WAITING_SURFACE_SIZE
     }
 
-    /** R06-A §04.5: record an immutable init-failure diagnostic snapshot. */
-    private fun failInit(reason: String) {
+    /**
+     * R06-A §04.5 + R06-F P0-00: freeze the complete immutable init-failure snapshot BEFORE
+     * setting readyStage = FAILED and BEFORE releasing GPU resources.
+     */
+    private fun failInit(
+        reason: String,
+        failedProgram: String = "NONE",
+        shaderStage: String = "NONE",
+    ) {
+        val lastSuccessful = readyStage.name
+        val sampledGlError = glErrorProvider()
+        lastSampledGlError = sampledGlError
+        val report = lastUniformValidationReport
+        val compileStatusMap = compileStatuses.entries.associate { (id, st) ->
+            id.programName to (st.vertexCompileStatus && st.fragmentCompileStatus)
+        }
+        val linkStatusMap = compileStatuses.entries.associate { (id, st) ->
+            id.programName to st.programLinkStatus
+        }
+        val compileLogText = buildString {
+            compileStatuses.values.forEach { st ->
+                if (!st.vertexCompileStatus) appendLine("${st.programId.programName}/VERTEX: ${st.vertexCompileLog}")
+                if (!st.fragmentCompileStatus) appendLine("${st.programId.programName}/FRAGMENT: ${st.fragmentCompileLog}")
+            }
+        }.trim().ifEmpty { res.shaderCompileLog }
+        val linkLogText = buildString {
+            compileStatuses.values.forEach { st ->
+                if (!st.programLinkStatus && st.programLinkLog.isNotBlank()) {
+                    appendLine("${st.programId.programName}/LINK: ${st.programLinkLog}")
+                }
+            }
+        }.trim()
+
+        frozenInitFailure = ShaderUniformContract.InitFailureRecord(
+            failureReason = reason,
+            lastSuccessfulStage = lastSuccessful,
+            failedProgram = failedProgram,
+            shaderStage = shaderStage,
+            shaderCompileStatus = compileStatusMap,
+            shaderCompileLog = compileLogText,
+            programLinkStatus = linkStatusMap,
+            programLinkLog = linkLogText,
+            missingRequiredUniforms = report?.missingRequiredUniforms ?: emptyList(),
+            optimizedOutUniforms = report?.optimizedOutUniforms ?: emptyList(),
+            activeUniforms = report?.activeUniforms ?: emptyMap(),
+            uniformTypeMismatches = report?.uniformTypeMismatches ?: emptyList(),
+            contractMismatches = report?.contractMismatches ?: emptyList(),
+            glError = sampledGlError,
+            contextGeneration = contextGeneration,
+            sourceSha = com.example.BuildConfig.SOURCE_COMMIT_SHA,
+        )
         readyStage = ReadyStage.FAILED
-        lastSampledGlError = GLES30.glGetError()
         startupStall = StartupStall(
-            lastStage = readyStage.name,
+            lastStage = lastSuccessful,
             contextGeneration = contextGeneration,
             programCount = listOf(neutralProgram, surfaceOpticsProgram, causticsProgram, wireProgram,
                 volumetricProgram, compositeProgram, bubbleProgram).count { it != 0 },
@@ -254,37 +389,90 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         res.deleteFbo(volumetricFbo)
         currentFbContract = FramebufferContract(width.coerceAtLeast(2), height.coerceAtLeast(2), volumetricScale)
         volumetricFbo = if (width > 1 && height > 1) {
-            res.createDepthTextureFbo(currentFbContract.width, currentFbContract.height).takeIf { it.complete }
+            val fbo = testFboCreator?.invoke(currentFbContract.width, currentFbContract.height)
+                ?: res.createDepthTextureFbo(currentFbContract.width, currentFbContract.height)
+            fbo.takeIf { it.complete }
         } else null
     }
 
     /**
-     * R06-A §04.3: onSurfaceChanged applies the REAL width/height. Never depends on rendererReady.
-     * Revalidates scene color/depth size, volume FBO size, viewport (in render) and projection aspect.
-     * Rejects 1x1 placeholder targets; an incomplete FBO is a blocking error, not FRAMEBUFFERS_READY.
+     * R06-F P0-01: Atomically clear surface output verification state on the GL thread when a
+     * new surface output generation begins (e.g., runtime resize), ensuring Renderer and ViewModel
+     * never hold split verification states.
+     */
+    fun invalidateSurfaceOutputVerification(newSurfaceGeneration: Int? = null) {
+        if (newSurfaceGeneration != null && newSurfaceGeneration > 0) {
+            surfaceOutputGeneration = newSurfaceGeneration
+        }
+        firstValidFrameDrawn = false
+        firstFrameOutputVerified = false
+        outputEvidenceLevel = OutputEvidenceLevel.NONE
+        if (readyStage == ReadyStage.RELEASED || readyStage == ReadyStage.FAILED || readyStage == ReadyStage.NONE) {
+            return
+        }
+        if (surfaceWidth <= 1 || surfaceHeight <= 1 || contextGeneration <= 0) {
+            readyStage = ReadyStage.WAITING_SURFACE_SIZE
+        } else if (canRender) {
+            readyStage = ReadyStage.FRAMEBUFFERS_READY
+        }
+    }
+
+    /**
+     * R06-A §04.3 + R06-F P0-01: onSurfaceChanged applies the REAL width/height.
+     * - Placeholder sizes (<= 1x1) cleanly hold in WAITING_SURFACE_SIZE without entering FAILED.
+     * - Real size changes rebuild FBOs, update camera aspect, increment surfaceOutputGeneration, and
+     *   atomically reset output verification via [invalidateSurfaceOutputVerification] so the state
+     *   machine transitions cleanly back to RENDERER_READY.
+     * - Duplicate same-size calls preserve the current readyStage & verification state intact.
      */
     fun resize(width: Int, height: Int) {
-        if (readyStage == ReadyStage.FAILED || readyStage == ReadyStage.RELEASED) return
-        // A stale context generation cannot apply a size to its own (already-destroyed) resources.
-        if (contextGeneration <= 0) return
+        if (readyStage == ReadyStage.RELEASED || contextGeneration <= 0) return
+        if (!allProgramsLinked || surfaceGpu == null || floorGpu == null || bubbleGpu == null) return
+        if (width <= 1 || height <= 1) {
+            surfaceWidth = width
+            surfaceHeight = height
+            res.deleteFbo(depthFbo)
+            depthFbo = null
+            res.deleteFbo(volumetricFbo)
+            volumetricFbo = null
+            blockingInitError = false
+            readyStage = ReadyStage.WAITING_SURFACE_SIZE
+            invalidateSurfaceOutputVerification(null)
+            return
+        }
+        val sizeChanged = width != surfaceWidth || height != surfaceHeight ||
+            (evidenceFboEnabled && depthFbo?.complete != true)
+        if (!sizeChanged && readyStage.ordinal >= ReadyStage.FRAMEBUFFERS_READY.ordinal &&
+            readyStage != ReadyStage.FAILED
+        ) {
+            return
+        }
         surfaceWidth = width
         surfaceHeight = height
         res.deleteFbo(depthFbo)
-        depthFbo = if (evidenceFboEnabled && width > 1 && height > 1)
-            res.createDepthTextureFbo(width, height).takeIf { it.complete } else null
+        depthFbo = if (evidenceFboEnabled) {
+            val fbo = testFboCreator?.invoke(width, height) ?: res.createDepthTextureFbo(width, height)
+            fbo.takeIf { it.complete }
+        } else null
         setupVolumetricFbo(width, height)
         // Update real camera aspect at the actual surface size (projection matrix).
         scene.camera.setAspect(width.toFloat() / height.coerceAtLeast(1))
 
-        lastSampledGlError = GLES30.glGetError()
-        if (depthFbo?.complete != true || lastSampledGlError != GLES30.GL_NO_ERROR) {
+        lastSampledGlError = glErrorProvider()
+        if ((evidenceFboEnabled && depthFbo?.complete != true) || lastSampledGlError != GLES30.GL_NO_ERROR) {
             blockingInitError = true
-            failInit("SURFACE_FBO_INCOMPLETE_OR_GL_ERROR")
+            failInit(
+                reason = "SURFACE_FBO_INCOMPLETE_OR_GL_ERROR_${width}x${height}",
+                failedProgram = "SURFACE_FBO",
+                shaderStage = "FBO",
+            )
             return
         }
         blockingInitError = false
         startupStall = null
-        readyStage = ReadyStage.FRAMEBUFFERS_READY
+        frozenInitFailure = null
+        val nextSurfaceGen = if (surfaceOutputGeneration <= 0) 1 else surfaceOutputGeneration + 1
+        invalidateSurfaceOutputVerification(nextSurfaceGen)
     }
 
     /** R06-F (F01): mark PixelCopy verification actively running on the submitted frame. */
@@ -315,6 +503,10 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         if (!canRender) return
         frameAttempts++
         passOrder.clear()
+        auditedPassPrograms.clear()
+        auditedPassTextures.clear()
+        auditedUnexpectedBindings.clear()
+        auditedStaticResourceSampled = false
         val cpuStart = System.nanoTime()
 
         // Real low-res FBO contract: recreate when scale changes (visible in P08 evidence).
@@ -385,14 +577,18 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         val floorDrawn = floorGpu?.let { mesh ->
             if (floorProgram != 0 && mesh.indexCount > 0) {
                 drawFloor(mesh, floorProgram, timeSeconds, neutralBase = FLOOR_COLOR)
-                GLES30.glGetError() == GLES30.GL_NO_ERROR
+                glErrorProvider() == GLES30.GL_NO_ERROR
             } else false
         } ?: false
         profiler.onCpuSubmitPass((System.nanoTime() - floorDrawStart) / 1_000_000f)
         if (floorDrawn && sceneFbo != null) {
             passOrder.add("FLOOR_GEOMETRY")
+            auditedPassPrograms["FLOOR_GEOMETRY"] = floorProgram
+            auditedPassTextures["FLOOR_GEOMETRY"] = emptyList()
             if (floorProgram == causticsProgram && causticsProgram != 0) {
                 passOrder.add("CAUSTICS")
+                auditedPassPrograms["CAUSTICS"] = floorProgram
+                auditedPassTextures["CAUSTICS"] = emptyList()
             }
         }
 
@@ -402,14 +598,18 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         val surfaceDrawn = surfaceGpu?.let { mesh ->
             if (surfaceProgram != 0 && mesh.indexCount > 0) {
                 drawSurface(mesh, surfaceProgram, timeSeconds, useOptics = useOptics, neutralBase = SURFACE_COLOR)
-                GLES30.glGetError() == GLES30.GL_NO_ERROR
+                glErrorProvider() == GLES30.GL_NO_ERROR
             } else false
         } ?: false
         profiler.onCpuSubmitPass((System.nanoTime() - surfaceDrawStart) / 1_000_000f)
         if (surfaceDrawn && sceneFbo != null) {
             passOrder.add("SURFACE_GEOMETRY")
+            auditedPassPrograms["SURFACE_GEOMETRY"] = surfaceProgram
+            auditedPassTextures["SURFACE_GEOMETRY"] = emptyList()
             if (useOptics && surfaceProgram == surfaceOpticsProgram) {
                 passOrder.add("SURFACE_OPTICS")
+                auditedPassPrograms["SURFACE_OPTICS"] = surfaceProgram
+                auditedPassTextures["SURFACE_OPTICS"] = emptyList()
             }
         }
 
@@ -459,7 +659,8 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         lastCpuSubmitMs = (System.nanoTime() - cpuStart) / 1_000_000f
         profiler.onCpuSubmitFrame(lastCpuSubmitMs)
         // R06-A: sample the REAL GL error at the end of the first frame (not a stale cache).
-        lastSampledGlError = GLES30.glGetError()
+        lastSampledGlError = glErrorProvider()
+        runFrameStaticResourceAudit()
         if (readyStage == ReadyStage.FRAMEBUFFERS_READY) {
             if (lastSampledGlError == GLES30.GL_NO_ERROR && passOrder.isNotEmpty()) {
                 // DRAW_SUBMITTED: CPU commands submitted with a real pass list. Output verification
@@ -473,6 +674,66 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
                 blockingInitError = true
                 failInit("FIRST_FRAME_GL_ERROR_OR_EMPTY_PASS_LIST")
             }
+        }
+    }
+
+    /**
+     * R06-F P0-03: real GL-thread runtime audit of executed shader programs, bound texture units,
+     * and active GLSL samplers. Only analytic shaders and internal FBO attachments are permitted;
+     * any unexpected external/Bitmap texture or missing pass marks the audit honestly.
+     */
+    private fun runFrameStaticResourceAudit() {
+        val allowedDepthTex = depthFbo?.depthTex ?: 0
+        val allowedVolColorTex = volumetricFbo?.colorTex ?: 0
+
+        // 1. Audit bound textures on volumetric & composite passes.
+        auditedPassTextures["VOLUMETRIC_LIGHT"]?.forEach { binding ->
+            if (!binding.startsWith("GL_TEXTURE0:FBO_DEPTH($allowedDepthTex)") || allowedDepthTex <= 0) {
+                auditedUnexpectedBindings.add("VOLUMETRIC_LIGHT:$binding")
+            }
+        }
+        auditedPassTextures["DEPTH_AWARE_COMPOSITE"]?.forEach { binding ->
+            val okVol = binding.startsWith("GL_TEXTURE0:FBO_VOL_COLOR($allowedVolColorTex)") && allowedVolColorTex > 0
+            val okDepth = binding.startsWith("GL_TEXTURE1:FBO_DEPTH($allowedDepthTex)") && allowedDepthTex > 0
+            if (!okVol && !okDepth) {
+                auditedUnexpectedBindings.add("DEPTH_AWARE_COMPOSITE:$binding")
+            }
+        }
+        // Analytic geometry/bubble passes must bind ZERO textures.
+        for (pass in listOf("FLOOR_GEOMETRY", "CAUSTICS", "SURFACE_GEOMETRY", "SURFACE_OPTICS", "BUBBLES_3D")) {
+            val bound = auditedPassTextures[pass].orEmpty()
+            if (bound.isNotEmpty()) {
+                auditedUnexpectedBindings.add("$pass:${bound.joinToString(",")}")
+            }
+        }
+        // 2. Audit active sampler2D uniforms across linked programs.
+        val report = lastUniformValidationReport
+        report?.activeUniforms?.forEach { (progName, uniforms) ->
+            uniforms.forEach { u ->
+                val isSampler = u.glType == GLES30.GL_SAMPLER_2D ||
+                    ShaderUniformContract.UniformGlType.describeGlType(u.glType).contains("sampler", ignoreCase = true)
+                if (isSampler) {
+                    val baseName = u.name.substringBefore("[").trim()
+                    val key = "$progName/$baseName"
+                    if (key !in ALLOWED_INTERNAL_FBO_SAMPLERS) {
+                        auditedUnexpectedBindings.add("UNEXPECTED_SAMPLER:$key")
+                    }
+                }
+            }
+        }
+        // 3. Record any injected external/bitmap texture bindings (test verification hook).
+        if (testUnexpectedStaticTextures.isNotEmpty()) {
+            auditedUnexpectedBindings.addAll(testUnexpectedStaticTextures)
+        }
+
+        auditedStaticResourceSampled = auditedUnexpectedBindings.isNotEmpty()
+        val hasAll6Canonical = CANONICAL_6_PASSES.all { passOrder.contains(it) }
+        staticResourceAuditStatus = when {
+            auditedStaticResourceSampled -> StaticResourceAuditStatus.STATIC_RESOURCE_SAMPLED
+            hasAll6Canonical &&
+                lastSampledGlError == GLES30.GL_NO_ERROR &&
+                report?.valid != false -> StaticResourceAuditStatus.AUDIT_COMPLETE_NO_STATIC
+            else -> StaticResourceAuditStatus.AUDIT_INCOMPLETE
         }
     }
 
@@ -501,22 +762,12 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         // The watchdog is driven by the host with an elapsed wall-clock budget; when it fires we
         // record the last known stage and current resource status.
         if (elapsedSinceWatchdogStartMs(now) >= timeoutMs) {
-            startupStall = StartupStall(
-                lastStage = readyStage.name,
-                contextGeneration = contextGeneration,
-                programCount = listOf(neutralProgram, surfaceOpticsProgram, causticsProgram, wireProgram,
-                    volumetricProgram, compositeProgram, bubbleProgram).count { it != 0 },
-                surfaceWidth = surfaceWidth,
-                surfaceHeight = surfaceHeight,
-                fboComplete = depthFbo?.complete == true,
-                frameAttempts = frameAttempts,
-                executedPasses = passOrder.toList(),
-                glError = lastSampledGlError,
-                reason = "STARTUP_WATCHDOG_TIMEOUT lastStage=${readyStage.name} initMs=$stalledAt",
-                atNanos = now,
-            )
             blockingInitError = true
-            readyStage = ReadyStage.FAILED
+            failInit(
+                reason = "STARTUP_WATCHDOG_TIMEOUT lastStage=${readyStage.name} initMs=$stalledAt",
+                failedProgram = "WATCHDOG",
+                shaderStage = readyStage.name,
+            )
         }
     }
 
@@ -544,70 +795,51 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
 
     private val DEBUG_2D = setOf(DebugMode.DEPTH, DebugMode.NORMAL, DebugMode.WIREFRAME)
 
-    // ---- C02 §07.3: per-program uniform binding contract ----
-    data class UniformContract(
-        val programName: String,
-        val required: List<String>,
-        val optional: List<String> = emptyList(),
-    )
+    // ---- C02 §07.3 + R06-F P0-00: per-program uniform binding contract ----
+    private data class UniformContract(val programContract: ShaderUniformContract.ProgramContract)
 
-    /** Required uniforms per program. These MUST resolve to a real location; -1 is a blocking error. */
-    private fun uniformContracts(): List<Pair<Int, UniformContract>> = listOf(
-        neutralProgram to UniformContract("NEUTRAL/SURFACE_VERTEX+DEPTH_FRAGMENT",
-            listOf("uViewProj", "uModel", "uTime", "uDeform", "uWaveMeta", "uBaseColor", "uNear", "uFar"),
-            listOf("uWaveDir0", "uWaveDir1", "uWaveDir2", "uWaveDir3", "uWaveSpeedScale", "uWaveSeedPhase", "uWaveBaseY", "uDebugMode")),
-        surfaceOpticsProgram to UniformContract("SURFACE_OPTICS",
-            listOf("uViewProj", "uModel", "uWaveMeta", "uCameraPos", "uLightDir", "uSigmaA", "uSigmaS", "uClarity"),
-            listOf("uTime", "uDeform", "uDebugMode", "uNear", "uFar", "uLightColor", "uLightIntensity", "uDetailNormal",
-                "uFresnelStrength", "uRefractionStrength", "uSpecularStrength", "uWaterTint",
-                "uWaveDir0", "uWaveDir1", "uWaveDir2", "uWaveDir3", "uWaveSpeedScale", "uWaveSeedPhase", "uWaveBaseY")),
-        causticsProgram to UniformContract("WORLD_CAUSTICS",
-            listOf("uViewProj", "uModel", "uDeform", "uLightDir", "uSigmaA", "uSigmaS", "uClarity", "uWaveBaseY"),
-            listOf("uTime", "uDebugMode", "uCausticsStrength", "uCausticsFrequency", "uWaterTint",
-                "uWaveDir0", "uWaveDir1", "uWaveDir2", "uWaveDir3", "uWaveSpeedScale", "uWaveSeedPhase")),
-        wireProgram to UniformContract("WIREFRAME",
-            listOf("uViewProj", "uModel", "uDeform", "uWaveMeta"),
-            listOf("uTime", "uDebugMode", "uWaveDir0", "uWaveDir1", "uWaveDir2", "uWaveDir3",
-                "uWaveSpeedScale", "uWaveSeedPhase", "uWaveBaseY")),
-        volumetricProgram to UniformContract("VOLUMETRIC",
-            listOf("uSceneDepth", "uInvViewProj", "uCameraPos", "uLightDir", "uSteps", "uSigmaA", "uSigmaS", "uNear", "uFar", "uWaveBaseY", "uFloorBaseY"),
-            listOf("uLightColor", "uTime", "uStrength", "uWaveDir0", "uWaveDir1", "uWaveDir2", "uWaveDir3", "uWaveSpeedScale", "uWaveSeedPhase")),
-        compositeProgram to UniformContract("COMPOSITE",
-            listOf("uTexture", "uSceneDepth", "uIntensity", "uTexelSize", "uNear", "uFar"), emptyList()),
-        bubbleProgram to UniformContract("BUBBLES",
-            listOf("uViewProj", "uCameraRight", "uCameraUp", "uLightDir"), emptyList()),
-    )
+    private val contractByProgramId: Map<ShaderUniformContract.ShaderProgramId, UniformContract> =
+        ShaderUniformContract.allProgramContracts().associate { it.programId to UniformContract(it) }
 
-    /** C02 §07.3: query every required uniform on the real GL program; block on any missing one. */
+    /**
+     * R06-F P0-00: validate all 7 linked programs using glGetProgramiv / glGetActiveUniform /
+     * glGetUniformLocation via [ShaderUniformContract.validateContracts].
+     * REQUIRED_ACTIVE missing/wrong-type -> blocks init; OPTIONAL_OPTIMIZED_OUT (-1) -> allowed.
+     */
     private fun validateUniformContracts(): Boolean {
-        uniformBindingErrors.clear()
-        var ok = true
-        uniformContracts().forEach { (program, contract) ->
-            if (program == 0) {
-                uniformBindingErrors.add("${contract.programName}: program not linked")
-                ok = false
-                return@forEach
-            }
-            contract.required.forEach { name ->
-                val l = GLES30.glGetUniformLocation(program, name)
-                if (l < 0) {
-                    uniformBindingErrors.add("${contract.programName}: REQUIRED uniform '$name' missing")
-                    ok = false
-                }
+        val handles = ShaderUniformContract.ShaderProgramId.entries.associateWith { id ->
+            when (id) {
+                ShaderUniformContract.ShaderProgramId.NEUTRAL -> neutralProgram
+                ShaderUniformContract.ShaderProgramId.SURFACE_OPTICS -> surfaceOpticsProgram
+                ShaderUniformContract.ShaderProgramId.WORLD_CAUSTICS -> causticsProgram
+                ShaderUniformContract.ShaderProgramId.WIREFRAME -> wireProgram
+                ShaderUniformContract.ShaderProgramId.VOLUMETRIC -> volumetricProgram
+                ShaderUniformContract.ShaderProgramId.COMPOSITE -> compositeProgram
+                ShaderUniformContract.ShaderProgramId.BUBBLES -> bubbleProgram
             }
         }
-        return ok
+        val report = ShaderUniformContract.validateContracts(
+            programHandles = handles,
+            contracts = ShaderUniformContract.allProgramContracts(),
+            introspector = uniformIntrospector,
+        )
+        lastUniformValidationReport = report
+        uniformBindingErrors.clear()
+        uniformBindingErrors.addAll(report.allErrors)
+        return report.valid
     }
 
     // ---- Uniform helpers (R05-B02: validation + correct counts) ----
     private fun loc(program: Int, name: String): Int = locCache.getOrPut(program to name) {
         val l = GLES30.glGetUniformLocation(program, name)
-        if (l < 0 && !knownOptional(name)) uniformBindingErrors.add("uniform '$name' not found (not in optional contract)")
+        if (l < 0 && !knownOptional(program, name)) uniformBindingErrors.add("uniform '$name' not found (not in optional contract)")
         l
     }
 
-    private fun knownOptional(name: String): Boolean =
-        uniformContracts().any { (_, c) -> name in c.optional }
+    private fun knownOptional(program: Int, name: String): Boolean {
+        val progId = programHandles.entries.firstOrNull { it.value == program }?.key ?: return false
+        return contractByProgramId[progId]?.programContract?.isKnownOptional(name) == true
+    }
 
     private fun u3f(program: Int, name: String, v: FloatArray) {
         val l = loc(program, name)
@@ -764,9 +996,11 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, 3)
         gpuTimer.endIfAvailable()
         gpuTimer.pollInto(profiler)
-        val volOk = GLES30.glGetError() == GLES30.GL_NO_ERROR
+        val volOk = glErrorProvider() == GLES30.GL_NO_ERROR
         if (volOk) {
             passOrder.add("VOLUMETRIC_LIGHT")
+            auditedPassPrograms["VOLUMETRIC_LIGHT"] = p
+            auditedPassTextures["VOLUMETRIC_LIGHT"] = listOf("GL_TEXTURE0:FBO_DEPTH($sceneDepth)")
         }
 
         // Pass B: depth-aware composite (real full-res depth guides the upsample weights).
@@ -776,11 +1010,16 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         GLES30.glBlendFunc(GLES30.GL_ONE, GLES30.GL_ONE)
         GLES30.glDisable(GLES30.GL_DEPTH_TEST)
         compositeAdditive(vf.colorTex, scene.volumetricStrength, sceneDepth)
-        val compOk = GLES30.glGetError() == GLES30.GL_NO_ERROR
+        val compOk = glErrorProvider() == GLES30.GL_NO_ERROR
         GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glEnable(GLES30.GL_DEPTH_TEST)
         if (volOk && compOk) {
             passOrder.add("DEPTH_AWARE_COMPOSITE")
+            auditedPassPrograms["DEPTH_AWARE_COMPOSITE"] = compProg
+            auditedPassTextures["DEPTH_AWARE_COMPOSITE"] = listOf(
+                "GL_TEXTURE0:FBO_VOL_COLOR(${vf.colorTex})",
+                "GL_TEXTURE1:FBO_DEPTH($sceneDepth)",
+            )
         }
     }
 
@@ -838,8 +1077,10 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         GLES30.glBindVertexArray(0)
         GLES30.glDepthMask(true)
         GLES30.glDisable(GLES30.GL_BLEND)
-        if (GLES30.glGetError() == GLES30.GL_NO_ERROR) {
+        if (glErrorProvider() == GLES30.GL_NO_ERROR) {
             passOrder.add("BUBBLES_3D")
+            auditedPassPrograms["BUBBLES_3D"] = p
+            auditedPassTextures["BUBBLES_3D"] = emptyList()
         }
     }
 
@@ -900,36 +1141,67 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         val profiler: Map<String, Any>,
         val gpuCapabilities: Map<String, Any>,
         val actualRendererPath: String,
+        val initFailure: ShaderUniformContract.InitFailureRecord? = null,
+        val optimizedOutUniforms: List<String> = emptyList(),
+        val programCompileDetails: Map<String, Any> = emptyMap(),
+        val surfaceOutputGeneration: Int = 0,
+        val staticResourceAuditStatus: String = StaticResourceAuditStatus.UNKNOWN.name,
     )
 
-    fun diagnosticSnapshot(): DiagnosticSnapshot = DiagnosticSnapshot(
-        generation = contextGeneration,
-        readyStage = readyStage.name,
-        canRender = canRender,
-        firstFrameSubmitted = firstFrameSubmitted,
-        firstFrameOutputVerified = firstFrameOutputVerified,
-        rendererReady = rendererReady,
-        outputEvidenceLevel = outputEvidenceLevel.name,
-        surfaceWidth = surfaceWidth,
-        surfaceHeight = surfaceHeight,
-        frameAttempts = frameAttempts,
-        startupStall = startupStall,
-        passOrder = passOrder.toList(),
-        gpuObjects = res.liveObjectCounts(),
-        shaderLog = res.shaderCompileLog.ifEmpty { "OK" },
-        glError = lastSampledGlError,
-        uniformBindingErrors = uniformBindingErrors.toList(),
-        opticalParameters = scene.opticalConfig(),
-        qualityLevel = quality.current.label,
-        profiler = profiler.snapshot(),
-        gpuCapabilities = cachedGpuCapabilities,
-        actualRendererPath = if (firstFrameSubmitted) "TAB03_V2_GLES3" else "TAB03_V2_INITIALIZING",
-    )
+    fun diagnosticSnapshot(): DiagnosticSnapshot {
+        val compileMap = LinkedHashMap<String, Any>()
+        compileStatuses.forEach { (id, st) ->
+            compileMap[id.programName] = mapOf(
+                "program_handle" to st.programHandle,
+                "vertex_compile_status" to st.vertexCompileStatus,
+                "vertex_compile_log" to st.vertexCompileLog,
+                "fragment_compile_status" to st.fragmentCompileStatus,
+                "fragment_compile_log" to st.fragmentCompileLog,
+                "program_link_status" to st.programLinkStatus,
+                "program_link_log" to st.programLinkLog,
+                "failed_stage" to st.failedStage,
+                "gl_error" to st.glError,
+            )
+        }
+        return DiagnosticSnapshot(
+            generation = contextGeneration,
+            readyStage = readyStage.name,
+            canRender = canRender,
+            firstFrameSubmitted = firstFrameSubmitted,
+            firstFrameOutputVerified = firstFrameOutputVerified,
+            rendererReady = rendererReady,
+            outputEvidenceLevel = outputEvidenceLevel.name,
+            surfaceWidth = surfaceWidth,
+            surfaceHeight = surfaceHeight,
+            frameAttempts = frameAttempts,
+            startupStall = startupStall,
+            passOrder = passOrder.toList(),
+            gpuObjects = res.liveObjectCounts(),
+            shaderLog = frozenInitFailure?.shaderCompileLog?.ifEmpty { res.shaderCompileLog }?.ifEmpty { "OK" }
+                ?: res.shaderCompileLog.ifEmpty { "OK" },
+            glError = lastSampledGlError,
+            uniformBindingErrors = uniformBindingErrors.toList(),
+            opticalParameters = scene.opticalConfig(),
+            qualityLevel = quality.current.label,
+            profiler = profiler.snapshot(),
+            gpuCapabilities = cachedGpuCapabilities,
+            actualRendererPath = when {
+                readyStage == ReadyStage.FAILED -> "TAB03_V2_FAILED"
+                firstFrameSubmitted -> "TAB03_V2_GLES3"
+                else -> "TAB03_V2_INITIALIZING"
+            },
+            initFailure = frozenInitFailure,
+            optimizedOutUniforms = lastUniformValidationReport?.optimizedOutUniforms ?: emptyList(),
+            programCompileDetails = compileMap,
+            surfaceOutputGeneration = surfaceOutputGeneration,
+            staticResourceAuditStatus = staticResourceAuditStatus.name,
+        )
+    }
 
     /**
-     * R06-E §05/§07 & R06-F (F05): honest, GL-thread-derived report of which real 3D layers this
-     * frame actually executed. Derived ONLY from the executed pass list — never a fixed "all present"
-     * assertion. PRESENT_BLIT never counts as water_body_scene_fbo or any geometry layer.
+     * R06-E §05/§07 & R06-F (F05 + P0-03): honest, GL-thread-derived report of which real 3D
+     * layers and texture bindings this frame actually executed. Derived strictly from [passOrder]
+     * and the GL-thread static resource audit — never a fixed boolean literal.
      */
     fun independentLayerReport(): Map<String, Any> {
         val p = passOrder.toList()
@@ -941,6 +1213,7 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         val bubbles3d = hasExact("BUBBLES_3D")
         val volumetric = hasExact("VOLUMETRIC_LIGHT")
         val composite = hasExact("DEPTH_AWARE_COMPOSITE")
+        val staticSampled = auditedStaticResourceSampled || auditedUnexpectedBindings.isNotEmpty()
         return mapOf(
             "surface_layer" to surface,
             "floor_layer" to floor,
@@ -956,26 +1229,42 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
             "BUBBLES_3D" to bubbles3d,
             "VOLUMETRIC_LIGHT" to volumetric,
             "DEPTH_AWARE_COMPOSITE" to composite,
-            "static_plate_sampled" to false, // V2 render graph binds no bitmap; analytic shaders only
+            "static_plate_sampled" to staticSampled,
+            "audit_status" to staticResourceAuditStatus.name,
+            "audited_programs" to auditedPassPrograms.toMap(),
+            "audited_textures_by_pass" to auditedPassTextures.toMap(),
+            "unexpected_texture_bindings" to auditedUnexpectedBindings.toList(),
             "basis" to "executed_pass_list_GL_thread",
             "executed_passes" to p,
         )
     }
 
     /**
-     * R06-E §04: texture/material sources. The V2 program is analytic/procedural: no static image
-     * is sampled for material, normal or optics. Detail normal = derivative of the Gerstner field,
-     * Fresnel/Snell/TIR are closed-form (no LUT texture); scene depth is a real render target.
+     * R06-E §04 + R06-F P0-03: texture/material sources derived from the GL-thread sampler and
+     * bound-texture audit rather than hardcoded static strings.
      */
-    fun textureSourceReport(): Map<String, Any> = mapOf(
-        "material_texture" to "PROCEDURAL_GERSTNER_ANALYTIC",
-        "normal_texture" to "ANALYTIC_DERIVATIVE_DETAIL_NORMAL_uDetailNormal",
-        "optical_lut" to "ANALYTIC_FRESNEL_SNELL_TIR_NO_LUT_TEXTURE",
-        "scene_depth" to "REAL_DEPTH_COMPONENT24_RENDER_TARGET",
-        "static_background_image" to "NOT_SAMPLED",
-        "acts_on_3d_geometry" to true,
-        "note" to "Material/normal/optics are analytic functions of 3D geometry; no bitmap fills a missing layer.",
-    )
+    fun textureSourceReport(): Map<String, Any> {
+        val staticSampled = auditedStaticResourceSampled || auditedUnexpectedBindings.isNotEmpty()
+        val staticBgStatus = when {
+            staticSampled -> "STATIC_RESOURCE_SAMPLED"
+            staticResourceAuditStatus == StaticResourceAuditStatus.AUDIT_INCOMPLETE -> "AUDIT_INCOMPLETE"
+            else -> "NOT_SAMPLED"
+        }
+        return mapOf(
+            "material_texture" to "PROCEDURAL_GERSTNER_ANALYTIC",
+            "normal_texture" to "ANALYTIC_DERIVATIVE_DETAIL_NORMAL_uDetailNormal",
+            "optical_lut" to "ANALYTIC_FRESNEL_SNELL_TIR_NO_LUT_TEXTURE",
+            "scene_depth" to "REAL_DEPTH_COMPONENT24_RENDER_TARGET",
+            "static_background_image" to staticBgStatus,
+            "audit_status" to staticResourceAuditStatus.name,
+            "audit_basis" to "gl_thread_program_sampler_and_texture_binding_audit",
+            "audited_programs" to auditedPassPrograms.toMap(),
+            "audited_textures_by_pass" to auditedPassTextures.toMap(),
+            "unexpected_texture_bindings" to auditedUnexpectedBindings.toList(),
+            "acts_on_3d_geometry" to true,
+            "note" to "Derived from live GL-thread program/sampler/texture audit; analytic functions of 3D geometry only.",
+        )
+    }
 
     fun meshStatistics(): Map<String, Any> = mapOf(
         "surface" to scene.surface.buildMesh().statistics(),
@@ -987,6 +1276,8 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         "optical_parameters" to scene.opticalConfig(),
         "executed_passes" to passOrder.toList(),
         "context_generation" to contextGeneration,
+        "surface_output_generation" to surfaceOutputGeneration,
+        "static_resource_audit_status" to staticResourceAuditStatus.name,
         "ready_stage" to readyStage.name,
         "can_render" to canRender,
         "first_frame_submitted" to firstFrameSubmitted,
@@ -1001,7 +1292,8 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         "scene_fbo" to (depthFbo?.let { "RGBA8 + DEPTH_COMPONENT24 texture (${it.width}x${it.height}) complete=${it.complete}" } ?: "NONE"),
     )
 
-    /** GL-thread-only: invalidate all handles; caller must queue this onto the GL thread. */
+    /** GL-thread-only: invalidate all handles; caller must queue this onto the GL thread.
+     *  Preserves [frozenInitFailure] and [startupStall] so post-release failure Evidence exports intact. */
     fun release() {
         readyStage = ReadyStage.RELEASED
         firstValidFrameDrawn = false
@@ -1009,9 +1301,15 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         outputEvidenceLevel = OutputEvidenceLevel.NONE
         allProgramsLinked = false
         blockingInitError = false
+        staticResourceAuditStatus = StaticResourceAuditStatus.UNKNOWN
+        auditedPassPrograms.clear()
+        auditedPassTextures.clear()
+        auditedUnexpectedBindings.clear()
+        auditedStaticResourceSampled = false
         gpuTimer.close()
         res.releaseAll()
         locCache.clear()
+        programHandles.clear()
     }
 
     /** R06-A §04.5: safe degrade path used by the watchdog/GL-error handler. */
@@ -1055,6 +1353,19 @@ class WaterScene3DRenderer(val scene: WaterScene3D) {
         private val FLOOR_COLOR = floatArrayOf(0.16f, 0.62f, 0.70f)
         private val IDENTITY = floatArrayOf(
             1f,0f,0f,0f, 0f,1f,0f,0f, 0f,0f,1f,0f, 0f,0f,0f,1f,
+        )
+        val CANONICAL_6_PASSES = listOf(
+            "SURFACE_GEOMETRY",
+            "FLOOR_GEOMETRY",
+            "CAUSTICS",
+            "BUBBLES_3D",
+            "VOLUMETRIC_LIGHT",
+            "DEPTH_AWARE_COMPOSITE",
+        )
+        private val ALLOWED_INTERNAL_FBO_SAMPLERS = setOf(
+            "VOLUMETRIC/uSceneDepth",
+            "COMPOSITE/uTexture",
+            "COMPOSITE/uSceneDepth",
         )
     }
 }

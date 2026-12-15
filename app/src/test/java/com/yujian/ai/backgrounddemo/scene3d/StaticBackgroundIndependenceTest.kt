@@ -178,12 +178,12 @@ class StaticBackgroundIndependenceTest {
     @Test
     fun `E06 evidence records static background state, actual renderer, texture source, pure-3D shot`() {
         val context = ApplicationProvider.getApplicationContext<Context>()
-        val snap = snapshotWith("STATIC_BACKGROUND_DISABLED", "DISABLED_DIAGNOSTIC", false)
-        val result = EvidenceZipExporterV2.exportImmutable(context, WaterLabTelemetryRecorder(), snap)
-        ZipFile(result.zipFile).use { zip ->
+        // 1. No captured PNG -> G12 is NOT_RUN and independent_3d_output_is_pure_3d MUST be false.
+        val noShotSnap = snapshotWith("STATIC_BACKGROUND_DISABLED", "DISABLED_DIAGNOSTIC", false)
+        val noShotRes = EvidenceZipExporterV2.exportImmutable(context, WaterLabTelemetryRecorder(), noShotSnap)
+        ZipFile(noShotRes.zipFile).use { zip ->
             val entry = zip.getEntry("04_RENDER_GRAPH/static_background_independence.json")!!
-            val text = zip.getInputStream(entry).bufferedReader().readText()
-            val obj = org.json.JSONObject(text)
+            val obj = org.json.JSONObject(zip.getInputStream(entry).bufferedReader().readText())
             assertEquals("STATIC_BACKGROUND_DISABLED", obj.getString("static_background_mode"))
             assertEquals("DISABLED_DIAGNOSTIC", obj.getString("static_background_participation"))
             assertEquals(false, obj.getBoolean("v1_host_mounted"))
@@ -195,12 +195,89 @@ class StaticBackgroundIndependenceTest {
                 zip.getInputStream(zip.getEntry("05_VISUAL_CAPTURE/capture_manifest.json")!!)
                     .bufferedReader().readText())
             assertEquals("05_TAB03_V2_DEFAULT", cm.getString("independent_3d_output_shot"))
-            assertTrue("pure-3D shot flag true under diagnostic", cm.getBoolean("independent_3d_output_is_pure_3d"))
+            assertFalse("without verified PNG, G12=NOT_RUN -> pure-3D flag must be false",
+                cm.getBoolean("independent_3d_output_is_pure_3d"))
 
             val gates = org.json.JSONObject(
                 zip.getInputStream(zip.getEntry("09_ACCEPTANCE/gate_results.json")!!)
                     .bufferedReader().readText())
-            assertTrue("separate G12 gate present", gates.has("G12_STATIC_BACKGROUND_INDEPENDENCE"))
+            assertEquals("NOT_RUN",
+                gates.getJSONObject("G12_STATIC_BACKGROUND_INDEPENDENCE").getString("status"))
+        }
+
+        // 2. Verified 6-pass audited 05_TAB03_V2_DEFAULT PNG -> G12=PENDING_REVIEW & pure-3D flag true.
+        val bmp = android.graphics.Bitmap.createBitmap(64, 64, android.graphics.Bitmap.Config.ARGB_8888)
+        for (y in 0 until 64) for (x in 0 until 64) {
+            val fy = y.toFloat() / 64f
+            val fx = x.toFloat() / 64f
+            val rC = (20 + 60f * kotlin.math.sin(fx * 14f).coerceAtLeast(0f)).toInt()
+            val gC = (95 + 110f * (1f - fy)).toInt()
+            val bC = (150 + 80f * (1f - fy)).toInt()
+            bmp.setPixel(x, y, android.graphics.Color.argb(255, rC, gC, bC))
+        }
+        val pngBytes = java.io.ByteArrayOutputStream().use {
+            bmp.compress(android.graphics.Bitmap.CompressFormat.PNG, 100, it)
+            bmp.recycle()
+            it.toByteArray()
+        }
+        val sha = java.security.MessageDigest.getInstance("SHA-256").digest(pngBytes)
+            .joinToString("") { "%02x".format(it) }
+        val r = WaterScene3DRenderer(scene = WaterScene3D())
+        val verifiedDiag = r.diagnosticSnapshot().copy(
+            generation = 1,
+            surfaceOutputGeneration = 1,
+            firstFrameOutputVerified = true,
+            readyStage = "RENDERER_READY",
+            actualRendererPath = "TAB03_V2_GLES3",
+            staticResourceAuditStatus = "AUDIT_COMPLETE_NO_STATIC",
+        )
+        val verifiedLayers = WaterScene3DRenderer.CANONICAL_6_PASSES.associateWith { true } + mapOf(
+            "surface_layer" to true,
+            "floor_world_caustics_layer" to true,
+            "water_body_scene_fbo" to true,
+            "bubbles_3d_layer" to true,
+            "volumetric_light_layer" to true,
+            "depth_aware_composite" to true,
+            "static_plate_sampled" to false,
+            "audit_status" to "AUDIT_COMPLETE_NO_STATIC",
+        )
+        val verifiedSnap = noShotSnap.copy(
+            hostInstanceId = 8L,
+            contextGeneration = 1,
+            surfaceGeneration = 1,
+            frameId = 7L,
+            diagnostic = verifiedDiag,
+            independentLayerReport = verifiedLayers,
+            textureSourceReport = r.textureSourceReport() + ("audit_status" to "AUDIT_COMPLETE_NO_STATIC"),
+            capturedPngs = mapOf("05_TAB03_V2_DEFAULT" to pngBytes),
+            captureManifest = mapOf(
+                "shots" to listOf(
+                    mapOf(
+                        "name" to "05_TAB03_V2_DEFAULT",
+                        "status" to "CAPTURED",
+                        "host_instance_id" to 8L,
+                        "context_generation" to 1,
+                        "surface_generation" to 1,
+                        "frame_id" to 7L,
+                        "executed_passes" to WaterScene3DRenderer.CANONICAL_6_PASSES,
+                        "capture_source" to "PIXELCOPY_SURFACE",
+                        "sha256" to sha,
+                    ),
+                ),
+            ),
+        )
+        val okRes = EvidenceZipExporterV2.exportImmutable(context, WaterLabTelemetryRecorder(), verifiedSnap)
+        ZipFile(okRes.zipFile).use { zip ->
+            val cm = org.json.JSONObject(
+                zip.getInputStream(zip.getEntry("05_VISUAL_CAPTURE/capture_manifest.json")!!)
+                    .bufferedReader().readText())
+            assertTrue("verified audited 6-pass PNG -> pure-3D flag true",
+                cm.getBoolean("independent_3d_output_is_pure_3d"))
+            val gates = org.json.JSONObject(
+                zip.getInputStream(zip.getEntry("09_ACCEPTANCE/gate_results.json")!!)
+                    .bufferedReader().readText())
+            assertEquals("PENDING_REVIEW",
+                gates.getJSONObject("G12_STATIC_BACKGROUND_INDEPENDENCE").getString("status"))
         }
     }
 
