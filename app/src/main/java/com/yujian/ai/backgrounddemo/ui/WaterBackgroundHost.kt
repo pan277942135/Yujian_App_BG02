@@ -182,6 +182,7 @@ fun WaterBackgroundHost(
                 WaterTabId.TAB01 -> LightweightAmbientRenderer()
                 WaterTabId.TAB02 -> OpticalWater25DRenderer(tab02Program)
                 WaterTabId.TAB03 -> AdvancedRealtimeOpticsRenderer(tab03Program)
+                WaterTabId.TAB04 -> LightweightAmbientRenderer()
             }
         }
 
@@ -230,6 +231,7 @@ fun WaterBackgroundHost(
             WaterTabId.TAB01 -> false
             WaterTabId.TAB02 -> tab02Program != null
             WaterTabId.TAB03 -> tab03Program != null
+            WaterTabId.TAB04 -> false
         }
 
         // Animation & telemetry loop (stops completely when motionEnabled == false to save power)
@@ -327,6 +329,7 @@ fun WaterBackgroundHost(
                             activeTab == WaterTabId.TAB01 -> "CANVAS_ONLY"
                             activeTab == WaterTabId.TAB02 && tab02Program != null -> "AGSL_TAB02_2_5D"
                             activeTab == WaterTabId.TAB03 && tab03Program != null -> "AGSL_TAB03_FULL"
+                            activeTab == WaterTabId.TAB04 -> "TAB04_GLES3_3D"
                             else -> "API24_32_CANVAS_FALLBACK"
                         }
                         val snap = telemetryRecorder.onFrame(

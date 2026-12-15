@@ -27,6 +27,7 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Analytics
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
@@ -73,6 +74,7 @@ fun LabControlSheet(
     onV2SceneParamChange: ((com.yujian.ai.backgrounddemo.scene3d.WaterSceneParams) -> com.yujian.ai.backgrounddemo.scene3d.WaterSceneParams) -> Unit = {},
     onV2ResetScene: () -> Unit = {},
     onExportV2Evidence: () -> Unit = {},
+    onEnterImmersive: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val params = state.activeParameters
@@ -342,6 +344,23 @@ fun LabControlSheet(
                                     if (state.evidenceCaptureInProgress) "CAPTURING 15 SHOTS & EXPORTING…"
                                     else "EXPORT V2.0 EVIDENCE",
                                 )
+                            }
+                        }
+                        if (state.activeTab == WaterTabId.TAB04) {
+                            Button(
+                                onClick = onEnterImmersive,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("tab04_immersive_enter"),
+                                shape = RoundedCornerShape(14.dp),
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                ),
+                            ) {
+                                Icon(Icons.Rounded.Visibility, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(Modifier.width(8.dp))
+                                Text(stringResource(R.string.action_immersive_enter))
                             }
                         }
                     }

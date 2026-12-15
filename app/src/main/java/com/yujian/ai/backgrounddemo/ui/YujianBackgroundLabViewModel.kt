@@ -83,13 +83,14 @@ data class WaterLabUiState(
     val v2RetryToken: Int = 0,
     /** R06-E: static-background policy. AUTO = V1 only for startup/fallback/master-compare. */
     val staticBackgroundMode: StaticBackgroundMode = StaticBackgroundMode.AUTO,
+    val immersiveMode: Boolean = false,
 ) {
     val activeParameters: WaterRenderParameters
         get() = parametersByTab[activeTab] ?: WaterRenderParameters.defaultsFor(activeTab)
 
-    /** R06-F (F05): original-master compare is disallowed while STATIC_BACKGROUND_DISABLED is active. */
+    /** R06-F (F05): original-master compare is disallowed while STATIC_BACKGROUND_DISABLED is active or on Tab04. */
     val compareMasterAllowed: Boolean
-        get() = !(activeTab == WaterTabId.TAB03 &&
+        get() = activeTab != WaterTabId.TAB04 && !(activeTab == WaterTabId.TAB03 &&
             tab03Version == Tab03Version.V2 &&
             staticBackgroundMode == StaticBackgroundMode.STATIC_BACKGROUND_DISABLED)
 
@@ -99,6 +100,7 @@ data class WaterLabUiState(
      */
     val v1HostAllowed: Boolean
         get() {
+            if (activeTab == WaterTabId.TAB04) return false
             // V1-primary tabs have no V2 path at all — V1 IS the renderer; diagnostics don't apply.
             if (activeTab != WaterTabId.TAB03 || tab03Version == Tab03Version.V1) return true
             // Tab03 V2 diagnostic mode removes V1 in every state — even if compareOriginalMaster was set.
@@ -112,6 +114,7 @@ data class WaterLabUiState(
     /** R06-E/F: honest label of the static-background participation state for evidence/UI. */
     val staticBackgroundParticipation: StaticBackgroundParticipation
         get() = when {
+            activeTab == WaterTabId.TAB04 -> StaticBackgroundParticipation.DISABLED_DIAGNOSTIC
             activeTab != WaterTabId.TAB03 || tab03Version == Tab03Version.V1 ->
                 StaticBackgroundParticipation.V1_PRIMARY_TAB
             staticBackgroundMode == StaticBackgroundMode.STATIC_BACKGROUND_DISABLED ->
@@ -144,6 +147,10 @@ class YujianBackgroundLabViewModel : ViewModel() {
         )
     }
 
+    fun setImmersiveMode(immersive: Boolean) {
+        _uiState.update { it.copy(immersiveMode = immersive) }
+    }
+
     fun selectTab(tab: WaterTabId) {
         _uiState.update { state ->
             val selected = when (tab) {
@@ -151,6 +158,7 @@ class YujianBackgroundLabViewModel : ViewModel() {
                 WaterTabId.TAB02 -> EffectiveRenderer.TAB02_V1_AGSL
                 WaterTabId.TAB03 -> if (state.tab03Version == Tab03Version.V2)
                     EffectiveRenderer.TAB03_V2_INITIALIZING else EffectiveRenderer.TAB03_V1_AGSL
+                WaterTabId.TAB04 -> EffectiveRenderer.TAB03_V2_INITIALIZING
             }
             val cleared = if (state.activeTab != tab) state.withRetiredCurrentV2Host() else state
             cleared.copy(
@@ -163,6 +171,7 @@ class YujianBackgroundLabViewModel : ViewModel() {
                 fallbackReason = if (state.activeTab != tab) null else cleared.fallbackReason,
                 v2InitFailure = if (state.activeTab != tab) null else cleared.v2InitFailure,
                 v2LastDiagnostic = if (state.activeTab != tab) null else cleared.v2LastDiagnostic,
+                immersiveMode = false,
             )
         }
     }
@@ -194,6 +203,7 @@ class YujianBackgroundLabViewModel : ViewModel() {
                 WaterTabId.TAB02 -> EffectiveRenderer.TAB02_V1_AGSL
                 WaterTabId.TAB03 -> if (state.tab03Version == Tab03Version.V2)
                     EffectiveRenderer.TAB03_V2_INITIALIZING else EffectiveRenderer.TAB03_V1_AGSL
+                WaterTabId.TAB04 -> EffectiveRenderer.TAB03_V2_INITIALIZING
             }
             state.copy(
                 parametersByTab = state.parametersByTab + (state.activeTab to defaults),
@@ -218,6 +228,7 @@ class YujianBackgroundLabViewModel : ViewModel() {
                 selectedRenderer = selected,
                 actualRenderer = selected,
                 fallbackReason = null,
+                immersiveMode = false,
             )
         }
     }
@@ -414,6 +425,7 @@ class YujianBackgroundLabViewModel : ViewModel() {
                 WaterTabId.TAB02 -> EffectiveRenderer.TAB02_V1_AGSL
                 WaterTabId.TAB03 -> if (saved.tab03Version == Tab03Version.V2)
                     EffectiveRenderer.TAB03_V2_INITIALIZING else EffectiveRenderer.TAB03_V1_AGSL
+                WaterTabId.TAB04 -> EffectiveRenderer.TAB03_V2_INITIALIZING
             }
             val actual = if (sameTab && saved.activeTab == WaterTabId.TAB03 && saved.tab03Version == Tab03Version.V2) {
                 state.actualRenderer
@@ -465,9 +477,10 @@ class YujianBackgroundLabViewModel : ViewModel() {
             ) {
                 return@update state // stale surface output generation (e.g. old PixelCopy after resize) — ignore
             }
-            val inV2ExclusivePath = state.activeTab == WaterTabId.TAB03 &&
+            val inV2ExclusivePath = (state.activeTab == WaterTabId.TAB03 &&
                 state.tab03Version == Tab03Version.V2 &&
-                !state.compareOriginalMaster
+                !state.compareOriginalMaster) ||
+                state.activeTab == WaterTabId.TAB04
             when (event.event) {
                 V2LifecycleEvent.INITIALIZING -> state.copy(
                     v2HostInstanceId = event.hostInstanceId,

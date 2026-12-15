@@ -2,6 +2,9 @@ package com.yujian.ai.backgrounddemo.ui
 
 import android.content.Intent
 import android.os.Build
+import androidx.activity.compose.BackHandler
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -97,6 +100,23 @@ fun YujianBackgroundLabScreen(
     val v2HostRef = remember { java.util.concurrent.atomic.AtomicReference<WaterGLSurfaceView?>(null) }
     val exportScope = rememberCoroutineScope()
 
+    BackHandler(enabled = state.immersiveMode) {
+        viewModel.setImmersiveMode(false)
+    }
+
+    LaunchedEffect(state.immersiveMode) {
+        val window = (context as? android.app.Activity)?.window
+        if (window != null) {
+            val controller = WindowInsetsControllerCompat(window, rootView)
+            if (state.immersiveMode) {
+                controller.hide(WindowInsetsCompat.Type.systemBars())
+                controller.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                controller.show(WindowInsetsCompat.Type.systemBars())
+            }
+        }
+    }
+
     LaunchedEffect(state.v1HostAllowed) {
         if (!state.v1HostAllowed) {
             loadedAssets = null
@@ -110,11 +130,14 @@ fun YujianBackgroundLabScreen(
         // SurfaceHolder initializes and PixelCopy verifies the real output before V1 unmounts.
         val v2Failed = state.actualRenderer == EffectiveRenderer.TAB03_V2_FALLBACK &&
             state.v2LifecycleStage == "FAILED"
-        if (state.activeTab == WaterTabId.TAB03 &&
+        val isTab04 = state.activeTab == WaterTabId.TAB04
+        val v2OrTab04Active = ((state.activeTab == WaterTabId.TAB03 &&
             state.tab03Version == Tab03Version.V2 &&
-            !state.compareOriginalMaster &&
+            !state.compareOriginalMaster) ||
+            isTab04) &&
             !v2Failed
-        ) {
+
+        if (v2OrTab04Active) {
             key(state.v2RetryToken) {
                 WaterBackground3DHost(
                     modifier = Modifier.fillMaxSize(),
@@ -233,101 +256,103 @@ fun YujianBackgroundLabScreen(
         }
 
         // Top floating tab selector + telemetry pill (leaves central ~60% clean!)
-        Column(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .widthIn(max = 600.dp)
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            TopTabSwitcherBar(
-                activeTab = state.activeTab,
-                onSelectTab = { viewModel.selectTab(it) },
-            )
-
-            Spacer(Modifier.height(6.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+        if (!state.immersiveMode) {
+            Column(
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .widthIn(max = 600.dp)
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                if (state.showTelemetryChip) {
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xCC062D3B),
-                        modifier = Modifier
-                            .clickable { viewModel.toggleTelemetryChip() }
-                            .testTag("fps_telemetry_chip"),
-                    ) {
-                        val t = state.telemetry
-                        Text(
-                            text = String.format(
-                                Locale.US,
-                                "%.0f FPS · P95 %.1fms · %s",
-                                t.fps,
-                                t.p95FrameTimeMs,
-                                if (state.compareOriginalMaster) "MASTER_RAW" else t.shaderVariant,
-                            ),
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelSmall,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                        )
-                    }
-                } else {
-                    Spacer(Modifier.width(1.dp))
-                }
+                TopTabSwitcherBar(
+                    activeTab = state.activeTab,
+                    onSelectTab = { viewModel.selectTab(it) },
+                )
 
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    FilterChip(
-                        selected = state.compareOriginalMaster,
-                        enabled = state.compareMasterAllowed,
-                        onClick = { viewModel.toggleCompareOriginalMaster() },
-                        label = {
-                            Text(
-                                text = stringResource(R.string.compare_original_master),
-                                style = MaterialTheme.typography.labelSmall,
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                imageVector = Icons.Rounded.Compare,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp),
-                            )
-                        },
-                        colors = FilterChipDefaults.filterChipColors(
-                            containerColor = Color(0x99062D3B),
-                            labelColor = Color.White,
-                            iconColor = Color.White,
-                            selectedContainerColor = Color(0xFFE0F7FA),
-                            selectedLabelColor = Color(0xFF062D3B),
-                            selectedLeadingIconColor = Color(0xFF062D3B),
-                        ),
-                        modifier = Modifier.testTag("compare_master_toggle"),
-                    )
+                Spacer(Modifier.height(6.dp))
 
-                    Surface(
-                        shape = RoundedCornerShape(14.dp),
-                        color = Color(0x99062D3B),
-                    ) {
-                        IconButton(
-                            onClick = { viewModel.toggleControlsExpanded() },
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (state.showTelemetryChip) {
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0xCC062D3B),
                             modifier = Modifier
-                                .size(48.dp)
-                                .testTag("hud_visibility_toggle"),
+                                .clickable { viewModel.toggleTelemetryChip() }
+                                .testTag("fps_telemetry_chip"),
                         ) {
-                            Icon(
-                                imageVector = if (state.controlsExpanded) {
-                                    Icons.Rounded.VisibilityOff
-                                } else {
-                                    Icons.Rounded.Visibility
-                                },
-                                contentDescription = stringResource(R.string.cd_toggle_controls),
-                                tint = Color.White,
+                            val t = state.telemetry
+                            Text(
+                                text = String.format(
+                                    Locale.US,
+                                    "%.0f FPS · P95 %.1fms · %s",
+                                    t.fps,
+                                    t.p95FrameTimeMs,
+                                    if (state.compareOriginalMaster) "MASTER_RAW" else t.shaderVariant,
+                                ),
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelSmall,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
                             )
+                        }
+                    } else {
+                        Spacer(Modifier.width(1.dp))
+                    }
+
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        FilterChip(
+                            selected = state.compareOriginalMaster,
+                            enabled = state.compareMasterAllowed,
+                            onClick = { viewModel.toggleCompareOriginalMaster() },
+                            label = {
+                                Text(
+                                    text = stringResource(R.string.compare_original_master),
+                                    style = MaterialTheme.typography.labelSmall,
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Compare,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            colors = FilterChipDefaults.filterChipColors(
+                                containerColor = Color(0x99062D3B),
+                                labelColor = Color.White,
+                                iconColor = Color.White,
+                                selectedContainerColor = Color(0xFFE0F7FA),
+                                selectedLabelColor = Color(0xFF062D3B),
+                                selectedLeadingIconColor = Color(0xFF062D3B),
+                            ),
+                            modifier = Modifier.testTag("compare_master_toggle"),
+                        )
+
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = Color(0x99062D3B),
+                        ) {
+                            IconButton(
+                                onClick = { viewModel.toggleControlsExpanded() },
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("hud_visibility_toggle"),
+                            ) {
+                                Icon(
+                                    imageVector = if (state.controlsExpanded) {
+                                        Icons.Rounded.VisibilityOff
+                                    } else {
+                                        Icons.Rounded.Visibility
+                                    },
+                                    contentDescription = stringResource(R.string.cd_toggle_controls),
+                                    tint = Color.White,
+                                )
+                            }
                         }
                     }
                 }
@@ -335,256 +360,296 @@ fun YujianBackgroundLabScreen(
         }
 
         // Bottom control & diagnostics sheet (collapsible for unobstructed screen recording)
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth(),
-            contentAlignment = Alignment.BottomCenter,
-        ) {
-            AnimatedVisibility(visible = state.controlsExpanded) {
-                LabControlSheet(
-                    state = state,
-                    assets = loadedAssets,
-                    onTogglePlayPause = { viewModel.togglePlayPause() },
-                    onReset = { viewModel.resetActiveTab() },
-                    onToggleSeedMode = { viewModel.toggleSeedMode() },
-                    onToggleControlsPanel = { showDiag -> viewModel.setShowDiagnosticsPanel(showDiag) },
-                    onExportEvidence = {
-                        runCatching {
-                            val result = EvidenceZipExporter.export(
-                                context = context,
-                                recorder = telemetryRecorder,
-                                activeTab = state.activeTab,
-                                parameters = state.activeParameters,
-                                seedMode = state.seedMode,
-                                compareMasterOnly = state.compareOriginalMaster,
-                                snapshot = state.telemetry,
-                                manifest = loadedAssets?.manifest,
-                                masterIdentityVerified = loadedAssets?.masterIdentityVerified == true,
-                                cleanPlateVerified = loadedAssets?.cleanPlateVerified == true,
-                                viewportWidth = viewportWidth,
-                                viewportHeight = viewportHeight,
-                                density = viewportDensity,
-                            )
-                            viewModel.onEvidenceExported(
-                                result,
-                                "已导出 ${result.zipFile.name} (${result.byteSize / 1024} KiB, SHA256: ${result.sha256.take(16)}...)",
-                            )
-                            val uri = FileProvider.getUriForFile(
-                                context,
-                                "${BuildConfig.APPLICATION_ID}.fileprovider",
-                                result.zipFile,
-                            )
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "application/zip"
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        if (!state.immersiveMode) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .fillMaxWidth(),
+                contentAlignment = Alignment.BottomCenter,
+            ) {
+                AnimatedVisibility(visible = state.controlsExpanded) {
+                    LabControlSheet(
+                        state = state,
+                        assets = loadedAssets,
+                        onTogglePlayPause = { viewModel.togglePlayPause() },
+                        onReset = { viewModel.resetActiveTab() },
+                        onToggleSeedMode = { viewModel.toggleSeedMode() },
+                        onToggleControlsPanel = { showDiag -> viewModel.setShowDiagnosticsPanel(showDiag) },
+                        onExportEvidence = {
+                            runCatching {
+                                val result = EvidenceZipExporter.export(
+                                    context = context,
+                                    recorder = telemetryRecorder,
+                                    activeTab = state.activeTab,
+                                    parameters = state.activeParameters,
+                                    seedMode = state.seedMode,
+                                    compareMasterOnly = state.compareOriginalMaster,
+                                    snapshot = state.telemetry,
+                                    manifest = loadedAssets?.manifest,
+                                    masterIdentityVerified = loadedAssets?.masterIdentityVerified == true,
+                                    cleanPlateVerified = loadedAssets?.cleanPlateVerified == true,
+                                    viewportWidth = viewportWidth,
+                                    viewportHeight = viewportHeight,
+                                    density = viewportDensity,
+                                )
+                                viewModel.onEvidenceExported(
+                                    result,
+                                    "已导出 ${result.zipFile.name} (${result.byteSize / 1024} KiB, SHA256: ${result.sha256.take(16)}...)",
+                                )
+                                val uri = FileProvider.getUriForFile(
+                                    context,
+                                    "${BuildConfig.APPLICATION_ID}.fileprovider",
+                                    result.zipFile,
+                                )
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "application/zip"
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(
+                                    Intent.createChooser(shareIntent, "分享诊断证据包")
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                )
+                            }.onFailure { err ->
+                                telemetryRecorder.recordError("Evidence export failed: ${err.message}")
+                                viewModel.onEvidenceExported(null, "导出失败: ${err.message}")
                             }
-                            context.startActivity(
-                                Intent.createChooser(shareIntent, "分享诊断证据包")
-                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                            )
-                        }.onFailure { err ->
-                            telemetryRecorder.recordError("Evidence export failed: ${err.message}")
-                            viewModel.onEvidenceExported(null, "导出失败: ${err.message}")
-                        }
-                    },
-                    onUpdateParameters = { transform -> viewModel.updateActiveParameters(transform) },
-                    onTab03VersionChange = { viewModel.setTab03Version(it) },
-                    onV2DebugModeChange = { viewModel.setV2DebugMode(it) },
-                    onStaticBackgroundModeChange = { viewModel.setStaticBackgroundMode(it) },
-                    onV2DriftChange = { viewModel.setV2DriftEnabled(it) },
-                    onV2SceneParamChange = { viewModel.updateV2SceneParams(it) },
-                    onV2ResetScene = { viewModel.resetV2SceneParams() },
-                    onExportV2Evidence = {
-                        if (!state.evidenceCaptureInProgress) {
-                            viewModel.setEvidenceCaptureInProgress(true)
-                            exportScope.launch(Dispatchers.Default) {
-                                try {
-                                    val saved = viewModel.snapshotUserStateForCapture()
-                                    val capturer = object : EvidenceCaptureController.FrameCapturer {
-                                        override fun saveUserState() = Unit
+                        },
+                        onUpdateParameters = { transform -> viewModel.updateActiveParameters(transform) },
+                        onTab03VersionChange = { viewModel.setTab03Version(it) },
+                        onV2DebugModeChange = { viewModel.setV2DebugMode(it) },
+                        onStaticBackgroundModeChange = { viewModel.setStaticBackgroundMode(it) },
+                        onV2DriftChange = { viewModel.setV2DriftEnabled(it) },
+                        onV2SceneParamChange = { viewModel.updateV2SceneParams(it) },
+                        onV2ResetScene = { viewModel.resetV2SceneParams() },
+                        onExportV2Evidence = {
+                            if (!state.evidenceCaptureInProgress) {
+                                viewModel.setEvidenceCaptureInProgress(true)
+                                exportScope.launch(Dispatchers.Default) {
+                                    try {
+                                        val saved = viewModel.snapshotUserStateForCapture()
+                                        val capturer = object : EvidenceCaptureController.FrameCapturer {
+                                            override fun saveUserState() = Unit
 
-                                        override fun applyMode(
-                                            spec: EvidenceCaptureController.ShotSpec,
-                                            onValidFrame: () -> Unit,
-                                        ) {
-                                            if (V2EvidenceExportCoordinator.isV1OrMasterShot(spec.name)) {
-                                                viewModel.applyV1CaptureMode(spec.name)
-                                                runBlocking { V2EvidenceExportCoordinator.awaitUiFrame() }
-                                            } else {
-                                                viewModel.switchToTab03V2ForCapture(saved.staticBackgroundMode)
-                                                val liveHost = runBlocking { V2EvidenceExportCoordinator.awaitLiveGlHost { v2HostRef.get() } }
-                                                liveHost?.beginCaptureSession()
-                                            }
-                                            onValidFrame()
-                                        }
-
-                                        override fun captureCurrentFrame(spec: EvidenceCaptureController.ShotSpec): ByteArray? =
-                                            captureCurrentFrameWithMetadata(spec).png
-
-                                        override fun captureCurrentFrameWithMetadata(
-                                            spec: EvidenceCaptureController.ShotSpec,
-                                        ): EvidenceCaptureController.CapturedFrame {
-                                            return if (V2EvidenceExportCoordinator.isV1OrMasterShot(spec.name)) {
-                                                V2EvidenceExportCoordinator.captureV1WindowFrame(rootView, spec)
-                                            } else {
-                                                V2EvidenceExportCoordinator.captureV2ModeShotBlocking(v2HostRef.get(), spec)
-                                            }
-                                        }
-
-                                        override fun restoreUserState() {
-                                            runBlocking {
-                                                V2EvidenceExportCoordinator.endHostCaptureSession(v2HostRef.get())
-                                            }
-                                            viewModel.restoreUserStateAfterCapture(saved)
-                                        }
-
-                                        override fun abort() {
-                                            restoreUserState()
-                                        }
-                                    }
-
-                                    val controller = EvidenceCaptureController(
-                                        capturer = capturer,
-                                        imageValidator = { spec, png, meta ->
-                                            val isV2Shot = !V2EvidenceExportCoordinator.isV1OrMasterShot(spec.name)
-                                            val renderMeta = meta?.let {
-                                                SurfaceOutputImageValidator.RenderMetadata(
-                                                    hostInstanceId = it.hostInstanceId,
-                                                    contextGeneration = it.contextGeneration,
-                                                    surfaceGeneration = it.surfaceGeneration,
-                                                    frameId = it.frameId,
-                                                    executedPasses = it.executedPasses,
-                                                    expectedHostInstanceId = it.hostInstanceId.takeIf { id -> id > 0L },
-                                                    expectedContextGeneration = it.contextGeneration.takeIf { g -> g > 0 },
-                                                    expectedSurfaceGeneration = it.surfaceGeneration.takeIf { s -> s > 0 },
-                                                    glError = it.diagnostic?.glError ?: 0,
-                                                    readyStage = it.diagnostic?.readyStage,
-                                                )
-                                            }
-                                            SurfaceOutputImageValidator.validatePngBytes(
-                                                pngBytes = png,
-                                                metadata = renderMeta,
-                                                profile = SurfaceOutputImageValidator.profileForShot(spec.name),
-                                                requireLiveMetadata = isV2Shot,
-                                            )
-                                        },
-                                    )
-                                    var frozenShot05Snapshot: com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot? = null
-                                    val shotResults = controller.runAll(
-                                        onValidFrameWait = { spec, cb ->
-                                            var ready = false
-                                            capturer.applyMode(spec) {
-                                                ready = if (V2EvidenceExportCoordinator.isV1OrMasterShot(spec.name)) {
-                                                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && rootView.isAttachedToWindow
+                                            override fun applyMode(
+                                                spec: EvidenceCaptureController.ShotSpec,
+                                                onValidFrame: () -> Unit,
+                                            ) {
+                                                if (V2EvidenceExportCoordinator.isV1OrMasterShot(spec.name)) {
+                                                    viewModel.applyV1CaptureMode(spec.name)
+                                                    runBlocking { V2EvidenceExportCoordinator.awaitUiFrame() }
                                                 } else {
-                                                    v2HostRef.get()?.hasLiveGlSurface() == true
+                                                    viewModel.switchToTab03V2ForCapture(saved.staticBackgroundMode)
+                                                    val liveHost = runBlocking { V2EvidenceExportCoordinator.awaitLiveGlHost { v2HostRef.get() } }
+                                                    liveHost?.beginCaptureSession()
+                                                }
+                                                onValidFrame()
+                                            }
+
+                                            override fun captureCurrentFrame(spec: EvidenceCaptureController.ShotSpec): ByteArray? =
+                                                captureCurrentFrameWithMetadata(spec).png
+
+                                            override fun captureCurrentFrameWithMetadata(
+                                                spec: EvidenceCaptureController.ShotSpec,
+                                            ): EvidenceCaptureController.CapturedFrame {
+                                                return if (V2EvidenceExportCoordinator.isV1OrMasterShot(spec.name)) {
+                                                    V2EvidenceExportCoordinator.captureV1WindowFrame(rootView, spec)
+                                                } else {
+                                                    V2EvidenceExportCoordinator.captureV2ModeShotBlocking(v2HostRef.get(), spec)
                                                 }
                                             }
-                                            cb(ready)
-                                        },
-                                        onProgress = { _, _ -> },
-                                        onShotCaptured = { result, _ ->
-                                            if (result.spec.name == "05_TAB03_V2_DEFAULT" && frozenShot05Snapshot == null) {
-                                                frozenShot05Snapshot = result.frozenRuntimeSnapshot ?: runBlocking {
-                                                    V2EvidenceExportCoordinator.captureRuntimeSnapshot(
-                                                        host = v2HostRef.get(),
-                                                        uiState = viewModel.uiState.value,
-                                                        capturedPngs = emptyMap(),
-                                                        captureManifest = emptyMap(),
-                                                        pure3dShotResult = result,
+
+                                            override fun restoreUserState() {
+                                                runBlocking {
+                                                    V2EvidenceExportCoordinator.endHostCaptureSession(v2HostRef.get())
+                                                }
+                                                viewModel.restoreUserStateAfterCapture(saved)
+                                            }
+
+                                            override fun abort() {
+                                                restoreUserState()
+                                            }
+                                        }
+
+                                        val controller = EvidenceCaptureController(
+                                            capturer = capturer,
+                                            imageValidator = { spec, png, meta ->
+                                                val isV2Shot = !V2EvidenceExportCoordinator.isV1OrMasterShot(spec.name)
+                                                val renderMeta = meta?.let {
+                                                    SurfaceOutputImageValidator.RenderMetadata(
+                                                        hostInstanceId = it.hostInstanceId,
+                                                        contextGeneration = it.contextGeneration,
+                                                        surfaceGeneration = it.surfaceGeneration,
+                                                        frameId = it.frameId,
+                                                        executedPasses = it.executedPasses,
+                                                        expectedHostInstanceId = it.hostInstanceId.takeIf { id -> id > 0L },
+                                                        expectedContextGeneration = it.contextGeneration.takeIf { g -> g > 0 },
+                                                        expectedSurfaceGeneration = it.surfaceGeneration.takeIf { s -> s > 0 },
+                                                        glError = it.diagnostic?.glError ?: 0,
+                                                        readyStage = it.diagnostic?.readyStage,
                                                     )
                                                 }
-                                            }
-                                        },
-                                    )
-                                    val manifest = controller.toManifest(shotResults)
-                                    val capturedPngs = controller.capturedBytes(shotResults)
-                                    val pure3dShotResult = shotResults.firstOrNull { it.spec.name == "05_TAB03_V2_DEFAULT" }
-                                    val frozenOrCaptured = frozenShot05Snapshot
-                                    val snap = if (frozenOrCaptured != null) {
-                                        V2EvidenceExportCoordinator.finalizeFrozenShot05Snapshot(
-                                            frozenShot05 = frozenOrCaptured,
-                                            fallbackSnapshot = frozenOrCaptured,
-                                            capturedPngs = capturedPngs,
-                                            captureManifest = manifest,
+                                                SurfaceOutputImageValidator.validatePngBytes(
+                                                    pngBytes = png,
+                                                    metadata = renderMeta,
+                                                    profile = SurfaceOutputImageValidator.profileForShot(spec.name),
+                                                    requireLiveMetadata = isV2Shot,
+                                                )
+                                            },
                                         )
-                                    } else {
-                                        V2EvidenceExportCoordinator.captureRuntimeSnapshot(
-                                            host = v2HostRef.get(),
-                                            uiState = viewModel.uiState.value,
-                                            capturedPngs = capturedPngs,
-                                            captureManifest = manifest,
-                                            pure3dShotResult = pure3dShotResult,
+                                        var frozenShot05Snapshot: com.yujian.ai.backgrounddemo.telemetry.EvidenceRuntimeSnapshot? = null
+                                        val shotResults = controller.runAll(
+                                            onValidFrameWait = { spec, cb ->
+                                                var ready = false
+                                                capturer.applyMode(spec) {
+                                                    ready = if (V2EvidenceExportCoordinator.isV1OrMasterShot(spec.name)) {
+                                                        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && rootView.isAttachedToWindow
+                                                    } else {
+                                                        v2HostRef.get()?.hasLiveGlSurface() == true
+                                                    }
+                                                }
+                                                cb(ready)
+                                            },
+                                            onProgress = { _, _ -> },
+                                            onShotCaptured = { result, _ ->
+                                                if (result.spec.name == "05_TAB03_V2_DEFAULT" && frozenShot05Snapshot == null) {
+                                                    frozenShot05Snapshot = result.frozenRuntimeSnapshot ?: runBlocking {
+                                                        V2EvidenceExportCoordinator.captureRuntimeSnapshot(
+                                                            host = v2HostRef.get(),
+                                                            uiState = viewModel.uiState.value,
+                                                            capturedPngs = emptyMap(),
+                                                            captureManifest = emptyMap(),
+                                                            pure3dShotResult = result,
+                                                        )
+                                                    }
+                                                }
+                                            },
                                         )
-                                    }
-                                    val result = withContext(Dispatchers.IO) {
-                                        EvidenceZipExporterV2.exportImmutable(
-                                            context = context,
-                                            recorder = telemetryRecorder,
-                                            snapshot = snap,
-                                        )
-                                    }
-                                    val capturedCount = shotResults.count { it.status == "CAPTURED" }
-                                    withContext(Dispatchers.Main) {
-                                        viewModel.onEvidenceExported(
-                                            null,
-                                            "已导出 V2 Evidence: ${result.zipFile.name} (截图 $capturedCount/${shotResults.size}, ${result.entryCount} 条目, ${result.byteSize / 1024} KiB)",
-                                        )
-                                        runCatching {
-                                            val uri = FileProvider.getUriForFile(
-                                                context, "${BuildConfig.APPLICATION_ID}.fileprovider", result.zipFile,
+                                        val manifest = controller.toManifest(shotResults)
+                                        val capturedPngs = controller.capturedBytes(shotResults)
+                                        val pure3dShotResult = shotResults.firstOrNull { it.spec.name == "05_TAB03_V2_DEFAULT" }
+                                        val frozenOrCaptured = frozenShot05Snapshot
+                                        val snap = if (frozenOrCaptured != null) {
+                                            V2EvidenceExportCoordinator.finalizeFrozenShot05Snapshot(
+                                                frozenShot05 = frozenOrCaptured,
+                                                fallbackSnapshot = frozenOrCaptured,
+                                                capturedPngs = capturedPngs,
+                                                captureManifest = manifest,
                                             )
-                                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                                type = "application/zip"
-                                                putExtra(Intent.EXTRA_STREAM, uri)
-                                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                                            }
-                                            context.startActivity(
-                                                Intent.createChooser(shareIntent, "分享 V2 诊断证据包")
-                                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                        } else {
+                                            V2EvidenceExportCoordinator.captureRuntimeSnapshot(
+                                                host = v2HostRef.get(),
+                                                uiState = viewModel.uiState.value,
+                                                capturedPngs = capturedPngs,
+                                                captureManifest = manifest,
+                                                pure3dShotResult = pure3dShotResult,
                                             )
                                         }
+                                        val result = withContext(Dispatchers.IO) {
+                                            EvidenceZipExporterV2.exportImmutable(
+                                                context = context,
+                                                recorder = telemetryRecorder,
+                                                snapshot = snap,
+                                            )
+                                        }
+                                        val capturedCount = shotResults.count { it.status == "CAPTURED" }
+                                        withContext(Dispatchers.Main) {
+                                            viewModel.onEvidenceExported(
+                                                null,
+                                                "已导出 V2 Evidence: ${result.zipFile.name} (截图 $capturedCount/${shotResults.size}, ${result.entryCount} 条目, ${result.byteSize / 1024} KiB)",
+                                            )
+                                            runCatching {
+                                                val uri = FileProvider.getUriForFile(
+                                                    context, "${BuildConfig.APPLICATION_ID}.fileprovider", result.zipFile,
+                                                )
+                                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                                    type = "application/zip"
+                                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                                }
+                                                context.startActivity(
+                                                    Intent.createChooser(shareIntent, "分享 V2 诊断证据包")
+                                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                                                )
+                                            }
+                                        }
+                                    } catch (err: Throwable) {
+                                        telemetryRecorder.recordError("V2 Evidence export failed: ${err.message}")
+                                        withContext(Dispatchers.Main) {
+                                            viewModel.onEvidenceExported(null, "V2 导出失败: ${err.message}")
+                                        }
+                                    } finally {
+                                        viewModel.setEvidenceCaptureInProgress(false)
                                     }
-                                } catch (err: Throwable) {
-                                    telemetryRecorder.recordError("V2 Evidence export failed: ${err.message}")
-                                    withContext(Dispatchers.Main) {
-                                        viewModel.onEvidenceExported(null, "V2 导出失败: ${err.message}")
-                                    }
-                                } finally {
-                                    viewModel.setEvidenceCaptureInProgress(false)
                                 }
                             }
-                        }
-                    },
-                )
-            }
+                        },
+                        onEnterImmersive = { viewModel.setImmersiveMode(true) },
+                    )
+                }
 
-            if (!state.controlsExpanded) {
+                if (!state.controlsExpanded) {
+                    Surface(
+                        onClick = { viewModel.toggleControlsExpanded() },
+                        shape = RoundedCornerShape(20.dp),
+                        color = Color(0xAA062D3B),
+                        modifier = Modifier
+                            .padding(bottom = 24.dp)
+                            .heightIn(min = 48.dp)
+                            .testTag("expand_hud_pill"),
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.KeyboardArrowUp,
+                                contentDescription = stringResource(R.string.cd_toggle_controls),
+                                tint = Color.White,
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "${state.activeTab.title} · 展开控制栏",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Immersive Mode Exit Overlay
+        if (state.immersiveMode) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .statusBarsPadding()
+                    .padding(16.dp),
+                contentAlignment = Alignment.TopEnd,
+            ) {
                 Surface(
-                    onClick = { viewModel.toggleControlsExpanded() },
+                    onClick = { viewModel.setImmersiveMode(false) },
                     shape = RoundedCornerShape(20.dp),
                     color = Color(0xAA062D3B),
-                    modifier = Modifier
-                        .padding(bottom = 24.dp)
-                        .heightIn(min = 48.dp)
-                        .testTag("expand_hud_pill"),
+                    modifier = Modifier.testTag("tab04_immersive_exit"),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowUp,
-                            contentDescription = stringResource(R.string.cd_toggle_controls),
+                            imageVector = Icons.Rounded.VisibilityOff,
+                            contentDescription = null,
                             tint = Color.White,
+                            modifier = Modifier.size(18.dp),
                         )
-                        Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "${state.activeTab.title} · 展开控制栏",
+                            text = stringResource(R.string.action_immersive_exit),
                             color = Color.White,
                             style = MaterialTheme.typography.labelMedium,
+                            fontWeight = FontWeight.Bold,
                         )
                     }
                 }
@@ -615,6 +680,7 @@ private fun TopTabSwitcherBar(
                     WaterTabId.TAB01 -> "tab_01_button"
                     WaterTabId.TAB02 -> "tab_02_button"
                     WaterTabId.TAB03 -> "tab_03_button"
+                    WaterTabId.TAB04 -> "tab_04_button"
                 }
                 Box(
                     modifier = Modifier

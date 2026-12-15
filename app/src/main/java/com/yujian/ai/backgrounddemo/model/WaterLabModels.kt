@@ -32,6 +32,14 @@ enum class WaterTabId(
         minRecommendedBubbles = 16,
         maxRecommendedBubbles = 24,
     ),
+    TAB04(
+        id = "TAB04",
+        title = "04 水下世界",
+        shortTitle = "04 水下世界",
+        defaultBubbleCount = 28,
+        minRecommendedBubbles = 20,
+        maxRecommendedBubbles = 36,
+    ),
 }
 
 enum class SeedMode(val label: String) {
@@ -186,6 +194,18 @@ data class WaterRenderParameters(
                 sunlightStrength = 0.78f,
                 causticsStrength = 0.80f,
                 refractionStrength = 0.65f,
+            )
+            WaterTabId.TAB04 -> WaterRenderParameters(
+                motionEnabled = true,
+                bubblesEnabled = true,
+                sunlightEnabled = true,
+                causticsEnabled = true,
+                refractionEnabled = true,
+                bubbleDensity = 0.70f, // ~28 active bubbles
+                bubbleSpeed = 1.15f,
+                sunlightStrength = 0.85f,
+                causticsStrength = 0.85f,
+                refractionStrength = 0.75f,
             )
         }
     }

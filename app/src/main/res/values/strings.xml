@@ -4,6 +4,9 @@
     <string name="tab_01_title">01 轻量自然微动</string>
     <string name="tab_02_title">02 2.5D通透水境</string>
     <string name="tab_03_title">03 高保真实时光学</string>
+    <string name="tab_04_title">04 水下世界</string>
+    <string name="action_immersive_enter">沉浸式查看</string>
+    <string name="action_immersive_exit">退出沉浸</string>
     <string name="action_play">播放</string>
     <string name="action_pause">暂停</string>
     <string name="action_reset">重置</string>
